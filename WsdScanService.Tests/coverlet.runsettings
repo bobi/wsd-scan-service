@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RunSettings>
+  <DataCollectionRunSettings>
+    <DataCollectors>
+      <DataCollector friendlyName="XPlat code coverage">
+        <Configuration>
+          <Format>cobertura</Format>
+          <ExcludeByFile>**/WsdSchemas/**,**/obj/**,**/Program.cs,**/DiscoveryServicesExtensions.cs,**/ScannerServicesExtensions.cs,**/WsdScanService.Contracts/**,**/WsdScanService.Discovery/SoapMessages/**,**/WsdScanService.Scanner/Wcf/**,**/WsdScanService.Scanner/Contracts/**,**/WsdScanService.Scanner/Extensions/**,**/WsdScanService.Scanner/Utils/WsdClientBinding.cs,**/WsdScanService.Scanner/Utils/WsdServerBinding.cs</ExcludeByFile>
+          <ExcludeByAttribute>Obsolete,GeneratedCodeAttribute,CompilerGeneratedAttribute,ExcludeFromCodeCoverageAttribute</ExcludeByAttribute>
+        </Configuration>
+      </DataCollector>
+    </DataCollectors>
+  </DataCollectionRunSettings>
+</RunSettings>

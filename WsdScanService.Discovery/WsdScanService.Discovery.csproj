@@ -16,4 +16,7 @@
     <PackageReference Include="System.ServiceModel.NetTcp" Version="[8.1.2, 9.0.0)" />
     <PackageReference Include="System.ServiceModel.Primitives" Version="[8.1.2, 9.0.0)" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="WsdScanService.Tests" />
+  </ItemGroup>
 </Project>

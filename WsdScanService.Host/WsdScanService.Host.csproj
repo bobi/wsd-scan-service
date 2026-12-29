@@ -37,4 +37,8 @@
       <Folder Include="tmp\wsdscan\" />
     </ItemGroup>
 
+    <ItemGroup>
+        <InternalsVisibleTo Include="WsdScanService.Tests" />
+    </ItemGroup>
+
 </Project>

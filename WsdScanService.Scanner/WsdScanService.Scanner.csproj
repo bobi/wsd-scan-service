@@ -18,4 +18,8 @@
         <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="11.0.0" />
     </ItemGroup>
     
+    <ItemGroup>
+        <InternalsVisibleTo Include="WsdScanService.Tests" />
+    </ItemGroup>
+
 </Project>

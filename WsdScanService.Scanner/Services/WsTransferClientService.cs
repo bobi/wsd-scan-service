@@ -40,7 +40,7 @@ internal class WsTransferClientService(ILogger<WsTransferClientService> logger)
         };
     }
 
-    private static (ThisDeviceType thisDeviceType, ThisModelType thisModelType, Hosted hostedService)
+    internal static (ThisDeviceType thisDeviceType, ThisModelType thisModelType, Hosted hostedService)
         ParseMetadata(Metadata metadata, XmlDocument? xmlDoc)
     {
         ThisDeviceType? thisDeviceType = null;
