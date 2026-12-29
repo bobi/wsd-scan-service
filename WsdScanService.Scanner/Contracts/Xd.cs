@@ -1,10 +1,20 @@
 using System.Xml;
-using System.Xml.Serialization;
 
 namespace WsdScanService.Scanner.Contracts;
 
 internal static class Xd
 {
+    public static class Soap12
+    {
+        public const string Namespace = "http://www.w3.org/2003/05/soap-envelope";
+        public const string MediaType = "application/soap+xml";
+    }
+
+    public static class Xop
+    {
+        public const string Namespace = "http://www.w3.org/2004/08/xop/include";
+    }
+
     public static class Addressing200408
     {
         public const string Namespace = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
@@ -94,19 +104,19 @@ internal static class Xd
             public const string ScannerStatusConditionClear = Namespace + "/ScannerStatusConditionClear";
             public const string JobStatusEvent = Namespace + "/JobStatusEvent";
             public const string JobEndStateEvent = Namespace + "/JobEndStateEvent";
+
+            public static readonly HashSet<string> OneWay =
+            [
+                ScannerElementsChangeEvent,
+                ScannerStatusSummaryEvent,
+                ScannerStatusConditionEvent,
+                ScannerStatusConditionClear,
+                JobStatusEvent,
+                JobEndStateEvent
+            ];
         }
 
         public static readonly XmlQualifiedName ScannerServiceTypeQName =
             new("ScannerServiceType", Namespace);
-
-        [XmlType(Namespace = Namespace)]
-        public enum GetScannerElementsRequestedElements
-        {
-            ScannerDescription,
-            ScannerConfiguration,
-            ScannerStatus,
-            DefaultScanTicket,
-            VendorSection
-        }
     }
 }

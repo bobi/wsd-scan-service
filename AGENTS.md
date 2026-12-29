@@ -11,7 +11,7 @@ dotnet build WsdScanService.sln
 # Test
 dotnet test WsdScanService.sln
 
-# Test with coverage (excludes generated WsdSchemas)
+# Test with coverage (excludes boilerplate and DTOs)
 dotnet test WsdScanService.sln --collect:"XPlat Code Coverage" --settings WsdScanService.Tests/coverlet.runsettings
 
 # Run locally (development)
@@ -31,14 +31,14 @@ Tests live in `WsdScanService.Tests` (xUnit).
 
 ## Architecture
 
-This is a .NET 10.0 implementation of the **WSD (Web Services for Devices) Scan Service** protocol — it makes scanners discoverable and operable over the network via WS-Discovery and SOAP/WCF.
+This is a .NET 11.0 implementation of the **WSD (Web Services for Devices) Scan Service** protocol — it makes scanners discoverable and operable over the network via WS-Discovery and SOAP 1.2 / MTOM over HTTP.
 
 ### Project Responsibilities
 
 | Project | Role |
 |---|---|
 | **Host** | Entry point; hosts all services; manages devices and scan jobs |
-| **Scanner** | WSD Scan protocol via CoreWCF; wraps SANE scanner backends |
+| **Scanner** | WSD Scan protocol via lightweight SOAP 1.2 / MTOM (`HttpClient` + Minimal API); wraps SANE scanner backends |
 | **Discovery** | WS-Discovery over UDP multicast; handles Hello/Bye/Probe/Resolve messages |
 | **Contracts** | Shared interfaces (`IWsScanner`, `IDeviceManager`, `IScanJobManager`) and entities |
 | **Common** | Configuration models (`ScanServiceConfiguration`, `ScanProfile`, `SaneConfiguration`), DI extensions, XML utils |
@@ -53,13 +53,13 @@ This is a .NET 10.0 implementation of the **WSD (Web Services for Devices) Scan 
 - Scanner: `SaneScanner` (SANE backend integration)
 - Discovery: `UdpListener`, `UdpPublisher`, `UdpClient`, `UdpMessagesProcessor`
 
-**Protocol Stack** — WS-Discovery runs over raw UDP (port 3702, multicast); the scan service itself uses CoreWCF (SOAP over HTTP).
+**Protocol Stack** — WS-Discovery runs over raw UDP (port 3702, multicast); the scan service uses SOAP 1.2 + WS-Addressing (August 2004) + MTOM/XOP over `HttpClient` and an ASP.NET Core Minimal API callback endpoint.
 
 **Configuration** — options bound from `appsettings.json` under `"WsdScanService"` section, overridable via environment variables with prefix `WS_SCAN_`. A volume-mounted `/app/custom-settings.json` is the production override mechanism.
 
 ### Docker Deployment Notes
 
-- Base image: `mcr.microsoft.com/dotnet/aspnet:10.0-alpine` with `gphoto2`, `sane-backends`, `imagemagick`
+- Base image: `mcr.microsoft.com/dotnet/aspnet:11.0-alpine` with `gphoto2`, `sane-backends`, `imagemagick`
 - Runs as non-root user `wsdscan` (UID 1000)
 - Requires **host networking** (`network_mode: host`) for WS-Discovery multicast to work
 - Scan output volume: `/app/scans`

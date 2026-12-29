@@ -1,83 +1,112 @@
 using System.Xml;
-using Microsoft.Extensions.Logging;
-using Ws.Devprof;
-using Ws.Mex;
-using WsdScanService.Common.Extensions;
-using WsdScanService.Common.Utils;
+using System.Xml.Linq;
 using WsdScanService.Contracts.Scanner.Entities;
 using WsdScanService.Scanner.Contracts;
-using WsdScanService.Scanner.Extensions;
+using WsdScanService.Scanner.Soap;
 
 namespace WsdScanService.Scanner.Services;
 
-internal class WsTransferClientService(ILogger<WsTransferClientService> logger)
+internal class WsTransferClientService(SoapHttpClient soapHttpClient)
 {
     public async Task<ScanDeviceMetadata> GetScanDeviceMetadataAsync(string deviceId, string mexAddress)
     {
-        await using var client = WsTransferClient.Create(mexAddress, logger);
+        var request = SoapEnvelope.CreateRequest(Xd.Transfer.Actions.Get, to: deviceId);
+        var response = await soapHttpClient.SendAsync(mexAddress, request);
 
-        var xmlCaptureBehavior = client.AddXmlCaptureBehavior();
+        return ParseMetadata(response.Envelope, deviceId);
+    }
 
-        var soapResponse =
-            await client.ExecuteInOperationContextAsync(async context =>
+    internal static ScanDeviceMetadata ParseMetadata(XDocument envelope, string deviceId)
+    {
+        var body = SoapEnvelope.GetBody(envelope);
+        var metadata = body.Element(SoapEnvelope.Mex + "Metadata")
+                       ?? throw new InvalidOperationException("Failed to parse metadata: Metadata element is missing.");
+
+        XElement? thisDevice = null;
+        XElement? thisModel = null;
+        XElement? relationship = null;
+
+        foreach (var section in metadata.Elements(SoapEnvelope.Mex + "MetadataSection"))
+        {
+            var dialect = section.Attribute("Dialect")?.Value;
+
+            if (dialect == Xd.DeviceProfile.DialectThisDevice)
             {
-                context.OutgoingMessageHeaders.To = new Uri(deviceId);
-                return await client.GetAsync();
-            });
+                thisDevice = section.Element(SoapEnvelope.Devprof + "ThisDevice");
+            }
+            else if (dialect == Xd.DeviceProfile.DialectThisModel)
+            {
+                thisModel = section.Element(SoapEnvelope.Devprof + "ThisModel");
+            }
+            else if (dialect == Xd.DeviceProfile.DialectRelationship)
+            {
+                relationship = section.Element(SoapEnvelope.Devprof + "Relationship");
+            }
+        }
 
-        var responseXml = xmlCaptureBehavior.Inspector.LastResponseXml;
+        if (thisDevice == null || thisModel == null
+            || relationship?.Attribute("Type")?.Value != Xd.DeviceProfile.RelationshipTypeHost)
+        {
+            throw new InvalidOperationException("Failed to parse metadata sections.");
+        }
 
-        var (thisDeviceType, thisModelType, hostedService) = ParseMetadata(soapResponse.Metadata, responseXml);
+        var hostedScanner = relationship.Elements(SoapEnvelope.Devprof + "Hosted")
+                                .FirstOrDefault(IsScannerHostedService)
+                            ?? throw new InvalidOperationException(
+                                "Device metadata has no Hosted service of type ScannerServiceType"
+                            );
+
+        var scanServiceAddress = hostedScanner
+                                     .Element(SoapEnvelope.Wsa + "EndpointReference")
+                                     ?.Element(SoapEnvelope.Wsa + "Address")
+                                     ?.Value.Trim();
+
+        if (string.IsNullOrEmpty(scanServiceAddress))
+        {
+            throw new InvalidOperationException(
+                $"Device {deviceId} scan service has no EndpointReference address"
+            );
+        }
+
+        var modelName = thisModel.Elements(SoapEnvelope.Devprof + "ModelName").FirstOrDefault()?.Value.Trim()
+                        ?? "Unknown";
+        var serialNumber = thisDevice.Element(SoapEnvelope.Devprof + "SerialNumber")?.Value.Trim()
+                           ?? string.Empty;
 
         return new ScanDeviceMetadata
         {
-            ModelName = thisModelType.ModelName.FirstOrDefault()?.Value ?? "Unknown",
-            SerialNumber = thisDeviceType.SerialNumber,
-            ScanServiceAddress = hostedService.EndpointReference.FirstOrDefault()?.Address.Value
-                                 ?? throw new InvalidOperationException(
-                                     $"Device {deviceId} scan service has no EndpointReference address"
-                                 )
+            ModelName = modelName,
+            SerialNumber = serialNumber,
+            ScanServiceAddress = scanServiceAddress
         };
     }
 
-    internal static (ThisDeviceType thisDeviceType, ThisModelType thisModelType, Hosted hostedService)
-        ParseMetadata(Metadata metadata, XmlDocument? xmlDoc)
+    private static bool IsScannerHostedService(XElement hosted)
     {
-        ThisDeviceType? thisDeviceType = null;
-        ThisModelType? thisModelType = null;
-        Relationship? relationship = null;
-
-        foreach (var metadataSection in metadata.MetadataSection)
+        var typesElement = hosted.Element(SoapEnvelope.Devprof + "Types");
+        if (typesElement == null)
         {
-            if (Xd.DeviceProfile.DialectThisDevice == metadataSection.Dialect)
+            return false;
+        }
+
+        foreach (var token in typesElement.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var colon = token.IndexOf(':');
+            if (colon <= 0 || colon == token.Length - 1)
             {
-                thisDeviceType = metadataSection.Any.Deserialize<ThisDeviceType>();
+                continue;
             }
 
-            if (Xd.DeviceProfile.DialectThisModel == metadataSection.Dialect)
-            {
-                thisModelType = metadataSection.Any.Deserialize<ThisModelType>();
-            }
+            var prefix = token[..colon];
+            var localName = token[(colon + 1)..];
+            var ns = typesElement.GetNamespaceOfPrefix(prefix)?.NamespaceName ?? string.Empty;
 
-            if (Xd.DeviceProfile.DialectRelationship == metadataSection.Dialect)
+            if (new XmlQualifiedName(localName, ns) == Xd.ScanService.ScannerServiceTypeQName)
             {
-                relationship = metadataSection.Any.Deserialize<Relationship>();
+                return true;
             }
         }
 
-        if (thisDeviceType == null || thisModelType == null ||
-            relationship is not { Type: Xd.DeviceProfile.RelationshipTypeHost })
-        {
-            throw new Exception("Failed to parse metadata sections.");
-        }
-
-        var hostedService = relationship.Any.Where(element => element.LocalName == "Hosted")
-            .Select(element => element.Deserialize<Hosted>())
-            .FirstOrDefault(hosted => XmlUtils
-                .ParseTypes(hosted.Types, xmlDoc?.GetAllNamespaces())
-                ?.Contains(Xd.ScanService.ScannerServiceTypeQName) ?? false
-            ) ?? throw new InvalidOperationException("Device metadata has no Hosted service of type ScannerServiceType");
-
-        return (thisDeviceType, thisModelType, hostedService);
+        return false;
     }
 }

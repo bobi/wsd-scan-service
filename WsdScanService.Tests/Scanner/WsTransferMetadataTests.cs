@@ -1,7 +1,10 @@
-using System.Xml;
-using Ws.Mex;
-using WsdScanService.Common.Extensions;
+using System.Net;
+using System.Text;
+using System.Xml.Linq;
+using Microsoft.Extensions.Logging.Abstractions;
+using WsdScanService.Scanner.Contracts;
 using WsdScanService.Scanner.Services;
+using WsdScanService.Scanner.Soap;
 
 namespace WsdScanService.Tests.Scanner;
 
@@ -60,27 +63,49 @@ public class WsTransferMetadataTests
         </env:Envelope>
         """;
 
-    private static (Metadata metadata, XmlDocument xmlDoc) LoadMetadata(string envelopeXml)
-    {
-        var xmlDoc = new XmlDocument();
-        xmlDoc.LoadXml(envelopeXml);
-
-        var metadataNode = xmlDoc.GetElementsByTagName("Metadata", "http://schemas.xmlsoap.org/ws/2004/09/mex")[0]
-                           ?? throw new InvalidOperationException("Metadata element not found");
-
-        return (metadataNode.Deserialize<Metadata>(), xmlDoc);
-    }
-
     [Fact]
     public void ParseMetadata_ExtractsCanonModelSerialAndWscnScannerEndpoint()
     {
-        var (metadata, xmlDoc) = LoadMetadata(CanonMf220MetadataEnvelope);
+        var doc = XDocument.Parse(CanonMf220MetadataEnvelope);
 
-        var (device, model, hosted) = WsTransferClientService.ParseMetadata(metadata, xmlDoc);
+        var metadata = WsTransferClientService.ParseMetadata(doc, "urn:uuid:canon-1");
 
-        Assert.Equal("RUV39748", device.SerialNumber);
-        Assert.Equal("Canon MF220 Series", model.ModelName.Single().Value);
-        Assert.Equal("http://192.168.8.166:80/wsd/scan", hosted.EndpointReference.Single().Address.Value);
+        Assert.Equal("RUV39748", metadata.SerialNumber);
+        Assert.Equal("Canon MF220 Series", metadata.ModelName);
+        Assert.Equal("http://192.168.8.166:80/wsd/scan", metadata.ScanServiceAddress);
+    }
+
+    [Fact]
+    public async Task GetScanDeviceMetadataAsync_SendsWsTransferGetWithDeviceIdAsTo()
+    {
+        XDocument? sentRequest = null;
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync(ct);
+            sentRequest = XDocument.Parse(body);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(CanonMf220MetadataEnvelope, Encoding.UTF8, Xd.Soap12.MediaType)
+            };
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var soapClient = new SoapHttpClient(httpClient, NullLogger<SoapHttpClient>.Instance);
+        var service = new WsTransferClientService(soapClient);
+
+        var metadata = await service.GetScanDeviceMetadataAsync(
+            "urn:uuid:canon-1",
+            "http://192.168.8.166:80/wsd/mex"
+        );
+
+        Assert.NotNull(sentRequest);
+        Assert.Equal(Xd.Transfer.Actions.Get, SoapEnvelope.GetHeaderAction(sentRequest));
+        Assert.Equal(
+            "urn:uuid:canon-1",
+            sentRequest.Root!.Element(SoapEnvelope.S + "Header")!.Element(SoapEnvelope.Wsa + "To")!.Value
+        );
+        Assert.Equal("Canon MF220 Series", metadata.ModelName);
+        Assert.Equal("http://192.168.8.166:80/wsd/scan", metadata.ScanServiceAddress);
     }
 
     [Fact]
@@ -114,15 +139,15 @@ public class WsTransferMetadataTests
             </env:Envelope>
             """;
 
-        var (metadata, xmlDoc) = LoadMetadata(printerOnlyEnvelope);
+        var doc = XDocument.Parse(printerOnlyEnvelope);
 
-        Assert.Throws<InvalidOperationException>(() => WsTransferClientService.ParseMetadata(metadata, xmlDoc));
+        Assert.Throws<InvalidOperationException>(() => WsTransferClientService.ParseMetadata(doc, "urn:uuid:p1"));
     }
 
     [Fact]
     public void ParseMetadata_ThrowsWhenRequiredSectionMissing()
     {
-        var (metadata, xmlDoc) = LoadMetadata("""
+        var doc = XDocument.Parse("""
             <env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope"
                           xmlns:mex="http://schemas.xmlsoap.org/ws/2004/09/mex">
               <env:Body>
@@ -131,6 +156,6 @@ public class WsTransferMetadataTests
             </env:Envelope>
             """);
 
-        Assert.Throws<Exception>(() => WsTransferClientService.ParseMetadata(metadata, xmlDoc));
+        Assert.Throws<InvalidOperationException>(() => WsTransferClientService.ParseMetadata(doc, "urn:uuid:empty"));
     }
 }

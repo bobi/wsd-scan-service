@@ -1,22 +1,19 @@
-using Microsoft.Extensions.Logging;
+using System.Globalization;
+using System.Xml.Linq;
 using Microsoft.Extensions.Options;
 using WsdScanService.Common.Configuration;
 using WsdScanService.Contracts.Scanner.Entities;
-using WsdScanService.Contracts.ScanService;
 using WsdScanService.Scanner.Contracts;
+using WsdScanService.Scanner.Soap;
 
 namespace WsdScanService.Scanner.Services;
 
 internal class WsScanClientService(
-    ILogger<WsScanClientService> logger,
+    SoapHttpClient soapHttpClient,
     IOptions<ScanServiceConfiguration> configuration)
 {
-    private WsScannerClient CreateClient(string scanServiceAddress) =>
-        WsScannerClient.Create(
-            scanServiceAddress,
-            TimeSpan.FromSeconds(configuration.Value.Wsd?.TimeoutSeconds ?? WsdConfiguration.DefaultTimeoutSeconds),
-            logger
-        );
+    private TimeSpan Timeout =>
+        TimeSpan.FromSeconds(configuration.Value.Wsd?.TimeoutSeconds ?? WsdConfiguration.DefaultTimeoutSeconds);
 
     public async Task<ScanJob> CreateScanJobAsync(
         string scanServiceAddress,
@@ -25,88 +22,128 @@ internal class WsScanClientService(
         ScanTicket scanTicket
     )
     {
-        await using var wsWsdScanClient = CreateClient(scanServiceAddress);
+        var wscn = SoapEnvelope.Wscn;
 
-        var request = new CreateScanJobRequest
-        {
-            CreateScanJobRequest1 = new CreateScanJobRequestType
-            {
-                ScanIdentifier = new String255ExtType { Value = scanIdentifier },
-                DestinationToken = new String255ExtType { Value = destinationToken },
-                ScanTicket = new ScanTicketType
-                {
-                    JobDescription = new JobDescriptionType
-                        { JobName = new String255ExtType { Value = "Scan Job" } },
+        // Element order follows WSD Scan XSD (DocumentParametersType sequence)
+        var body = new XElement(
+            wscn + "CreateScanJobRequest",
+            new XElement(wscn + "ScanIdentifier", scanIdentifier),
+            new XElement(wscn + "DestinationToken", destinationToken),
+            new XElement(
+                wscn + "ScanTicket",
+                new XElement(
+                    wscn + "JobDescription",
+                    new XElement(wscn + "JobName", "Scan Job")
+                ),
+                new XElement(
+                    wscn + "DocumentParameters",
+                    new XElement(wscn + "Format", scanTicket.Format),
+                    new XElement(
+                        wscn + "CompressionQualityFactor",
+                        scanTicket.Quality.ToString(CultureInfo.InvariantCulture)
+                    ),
+                    new XElement(
+                        wscn + "ImagesToTransfer",
+                        scanTicket.ImagesToTransfer.ToString(CultureInfo.InvariantCulture)
+                    ),
+                    new XElement(wscn + "InputSource", scanTicket.InputSource),
+                    new XElement(wscn + "ContentType", scanTicket.ContentType),
+                    new XElement(
+                        wscn + "InputSize",
+                        new XElement(
+                            wscn + "DocumentSizeAutoDetect",
+                            scanTicket.SizeAutoDetect ? "true" : "false"
+                        )
+                    ),
+                    new XElement(
+                        wscn + "MediaSides",
+                        new XElement(
+                            wscn + "MediaFront",
+                            new XElement(
+                                wscn + "Resolution",
+                                new XElement(wscn + "Width", scanTicket.Resolution.ToString(CultureInfo.InvariantCulture)),
+                                new XElement(wscn + "Height", scanTicket.Resolution.ToString(CultureInfo.InvariantCulture))
+                            )
+                        )
+                    )
+                )
+            )
+        );
 
-                    DocumentParameters = new DocumentParametersType
-                    {
-                        Format = new DocumentFormatType { Value = scanTicket.Format },
-                        CompressionQualityFactor = new CompressionQualityFactorType { Value = scanTicket.Quality },
-                        InputSource = new DocumentInputSourceType { Value = scanTicket.InputSource },
-                        ContentType = new ContentTypeTicketType { Value = scanTicket.ContentType },
-                        InputSize = new DocumentInputSizeType
-                            { Item = new BoolExtType { Value = scanTicket.SizeAutoDetect } },
-                        ImagesToTransfer = new ImagesToTransferType { Value = scanTicket.ImagesToTransfer },
+        var request = SoapEnvelope.CreateRequest(
+            Xd.ScanService.Actions.CreateScanJob,
+            to: scanServiceAddress,
+            bodyContent: body,
+            extraNamespaces: [("wscn", wscn)]
+        );
 
-                        MediaSides = new MediaSidesType
-                        {
-                            MediaFront = new MediaSideType
-                            {
-                                Resolution = new ResolutionPairExtType
-                                {
-                                    Width = new IntOneExtType { Value = scanTicket.Resolution },
-                                    Height = new IntOneExtType { Value = scanTicket.Resolution }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        };
+        var response = await soapHttpClient.SendAsync(scanServiceAddress, request, Timeout);
+        var createResponse = SoapEnvelope.GetBody(response.Envelope).Element(wscn + "CreateScanJobResponse")
+                             ?? throw new InvalidOperationException("Missing CreateScanJobResponse element");
 
-        var response = await wsWsdScanClient.CreateScanJobAsync(request);
+        var jobIdText = createResponse.Element(wscn + "JobId")?.Value.Trim()
+                        ?? throw new InvalidOperationException("CreateScanJobResponse is missing JobId");
+        var jobToken = createResponse.Element(wscn + "JobToken")?.Value.Trim()
+                       ?? throw new InvalidOperationException("CreateScanJobResponse is missing JobToken");
+        var imagesText = createResponse
+                             .Element(wscn + "DocumentFinalParameters")
+                             ?.Element(wscn + "ImagesToTransfer")
+                             ?.Value.Trim()
+                         ?? throw new InvalidOperationException(
+                             "CreateScanJobResponse is missing DocumentFinalParameters/ImagesToTransfer"
+                         );
 
         return new ScanJob
         {
-            JobId = response.CreateScanJobResponse1.JobId.Value,
-            JobToken = response.CreateScanJobResponse1.JobToken.Value,
-            ImagesToTransfer = response.CreateScanJobResponse1.DocumentFinalParameters.ImagesToTransfer.Value
+            JobId = int.Parse(jobIdText, CultureInfo.InvariantCulture),
+            JobToken = jobToken,
+            ImagesToTransfer = int.Parse(imagesText, CultureInfo.InvariantCulture)
         };
     }
 
     public async Task CancelScanJobAsync(string scanServiceAddress, ScanJob scanJob)
     {
-        await using var wsWsdScanClient = CreateClient(scanServiceAddress);
+        var wscn = SoapEnvelope.Wscn;
+        var body = new XElement(
+            wscn + "CancelJobRequest",
+            new XElement(wscn + "JobId", scanJob.JobId.ToString(CultureInfo.InvariantCulture))
+        );
 
-        var cancelJobRequest = new CancelJobRequest
-        {
-            CancelJobRequest1 = new CancelJobRequestType
-            {
-                JobId = new IntOneExtType { Value = scanJob.JobId }
-            }
-        };
+        var request = SoapEnvelope.CreateRequest(
+            Xd.ScanService.Actions.CancelJob,
+            to: scanServiceAddress,
+            bodyContent: body,
+            extraNamespaces: [("wscn", wscn)]
+        );
 
-        await wsWsdScanClient.CancelJobAsync(cancelJobRequest);
+        await soapHttpClient.SendAsync(scanServiceAddress, request, Timeout, allowEmptyResponse: true);
     }
-
 
     // Returns path to a temp file with the image; caller owns and must delete it
     public async Task<string> RetrieveImage(string scanServiceAddress, ScanJob scanJob)
     {
-        await using var wsWsdScanClient = CreateClient(scanServiceAddress);
+        var wscn = SoapEnvelope.Wscn;
+        var body = new XElement(
+            wscn + "RetrieveImageRequest",
+            new XElement(wscn + "JobId", scanJob.JobId.ToString(CultureInfo.InvariantCulture)),
+            new XElement(wscn + "JobToken", scanJob.JobToken)
+        );
 
-        var retrieveRequest = new RetrieveImageRequest
-        {
-            RetrieveImageRequest1 = new RetrieveImageRequestType
-            {
-                JobId = new IntOneExtType { Value = scanJob.JobId },
-                JobToken = new String255ExtType { Value = scanJob.JobToken }
-            }
-        };
+        var request = SoapEnvelope.CreateRequest(
+            Xd.ScanService.Actions.RetrieveImage,
+            to: scanServiceAddress,
+            bodyContent: body,
+            extraNamespaces: [("wscn", wscn)]
+        );
 
-        var retrieveResponse = await wsWsdScanClient.RetrieveImageAsync(retrieveRequest);
+        var response = await soapHttpClient.SendAsync(scanServiceAddress, request, Timeout);
+        var retrieveResponse = SoapEnvelope.GetBody(response.Envelope).Element(wscn + "RetrieveImageResponse")
+                               ?? throw new InvalidOperationException("Missing RetrieveImageResponse element");
 
-        var imageData = retrieveResponse.RetrieveImageResponse1.ScanData.Value;
+        var scanDataElement = retrieveResponse.Element(wscn + "ScanData");
+        var imageData = scanDataElement != null
+            ? MtomMessageParser.ExtractBinaryData(scanDataElement, response.Attachments)
+            : null;
 
         if (imageData is not { Length: > 0 })
         {
@@ -122,25 +159,27 @@ internal class WsScanClientService(
 
     public async Task GetActiveJobsAsync(string scanServiceAddress)
     {
-        await using var wsWsdScanClient = CreateClient(scanServiceAddress);
+        var wscn = SoapEnvelope.Wscn;
+        var request = SoapEnvelope.CreateRequest(
+            Xd.ScanService.Actions.GetActiveJobs,
+            to: scanServiceAddress,
+            bodyContent: new XElement(wscn + "GetActiveJobsRequest"),
+            extraNamespaces: [("wscn", wscn)]
+        );
 
-        var request = new GetActiveJobsRequest()
-        {
-            GetActiveJobsRequest1 = new GetActiveJobsRequestType()
-        };
-
-        await wsWsdScanClient.GetActiveJobsAsync(request);
+        await soapHttpClient.SendAsync(scanServiceAddress, request, Timeout);
     }
 
     public async Task GetJobHistoryAsync(string scanServiceAddress)
     {
-        await using var wsWsdScanClient = CreateClient(scanServiceAddress);
+        var wscn = SoapEnvelope.Wscn;
+        var request = SoapEnvelope.CreateRequest(
+            Xd.ScanService.Actions.GetJobHistory,
+            to: scanServiceAddress,
+            bodyContent: new XElement(wscn + "GetJobHistoryRequest"),
+            extraNamespaces: [("wscn", wscn)]
+        );
 
-        var request = new GetJobHistoryRequest()
-        {
-            GetJobHistoryRequest1 = new GetJobHistoryRequestType()
-        };
-
-        await wsWsdScanClient.GetJobHistoryAsync(request);
+        await soapHttpClient.SendAsync(scanServiceAddress, request, Timeout);
     }
 }

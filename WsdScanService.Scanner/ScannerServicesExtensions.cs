@@ -1,15 +1,14 @@
-﻿using CoreWCF.Configuration;
-using CoreWCF.Description;
-using Microsoft.AspNetCore.Builder;
+﻿using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using WsdScanService.Common.Configuration;
 using WsdScanService.Contracts.Scanner;
 using WsdScanService.Scanner.Contracts;
 using WsdScanService.Scanner.Services;
-using WsdScanService.Scanner.Utils;
-using WsdScanService.Scanner.Wcf;
+using WsdScanService.Scanner.Soap;
 
 namespace WsdScanService.Scanner;
 
@@ -20,17 +19,28 @@ public static class ScannerServicesExtensions
         IConfiguration config
     )
     {
-        services.AddServiceModelServices().AddServiceModelMetadata();
+        services.AddSingleton(provider =>
+        {
+            var handler = new SocketsHttpHandler
+            {
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+            };
+            var httpClient = new HttpClient(handler)
+            {
+                // Per-call timeouts are enforced via CancellationTokenSource in SoapHttpClient
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+
+            return new SoapHttpClient(
+                httpClient,
+                provider.GetRequiredService<ILogger<SoapHttpClient>>(),
+                ownsClient: true
+            );
+        });
 
         services.AddSingleton<WsEventingClientService>();
         services.AddSingleton<WsTransferClientService>();
         services.AddSingleton<WsScanClientService>();
-
-        // services.AddSingleton<IServiceBehavior, UseRequestHeadersForMetadataAddressBehavior>(); // Optional for tracing
-        // services.AddSingleton<IServiceBehavior, ServiceDebugBehavior>(); // Optional for tracing
-        services.AddSingleton<IServiceBehavior, LoggingServiceBehaviour>(); // Optional for tracing
-
-        services.AddScoped<WsScanCallbackService>();
 
         services.AddSingleton<ImageConverterService>();
         services.AddSingleton<IWsScanner, WsScanner>();
@@ -41,26 +51,14 @@ public static class ScannerServicesExtensions
         return services;
     }
 
-    public static IApplicationBuilder ConfigureScannerServices(this IApplicationBuilder app)
+    public static IEndpointRouteBuilder ConfigureScannerServices(this IEndpointRouteBuilder app)
     {
         var wsdScanServiceHostConfiguration =
-            app.ApplicationServices.GetRequiredService<IOptions<ScanServiceConfiguration>>();
+            app.ServiceProvider.GetRequiredService<IOptions<ScanServiceConfiguration>>();
 
         var soapEndpointPath = wsdScanServiceHostConfiguration.Value.ScanEndpoint;
 
-        app.UseServiceModel(builder =>
-            {
-                builder.AddService<WsScanCallbackService>(_ => { })
-                    .AddServiceEndpoint<WsScanCallbackService, IWsScannerCallback>(
-                        new WsdServerBinding(),
-                        soapEndpointPath
-                    );
-
-                var serviceMetadataBehavior =
-                    app.ApplicationServices.GetRequiredService<ServiceMetadataBehavior>();
-                serviceMetadataBehavior.HttpGetEnabled = true;
-            }
-        );
+        app.MapPost(soapEndpointPath, WsScanCallbackEndpoint.HandleAsync);
 
         return app;
     }

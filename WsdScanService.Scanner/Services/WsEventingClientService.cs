@@ -1,31 +1,23 @@
 using System.Collections.Immutable;
 using System.Xml;
-using Windows.Wdp.Scan;
-using Microsoft.Extensions.Logging;
+using System.Xml.Linq;
 using Microsoft.Extensions.Options;
 using WsdScanService.Common.Configuration;
 using WsdScanService.Contracts.Scanner.Entities;
 using WsdScanService.Scanner.Contracts;
-using WsdScanService.Scanner.WsdSchemas.WsAddressing;
-using WsdScanService.Scanner.WsdSchemas.WsEventing;
+using WsdScanService.Scanner.Soap;
 
 namespace WsdScanService.Scanner.Services;
 
 internal class WsEventingClientService(
-    ILogger<WsEventingClientService> logger,
+    SoapHttpClient soapHttpClient,
     IOptions<ScanServiceConfiguration> hostConfiguration)
 {
     private readonly Dictionary<SubscriptionEventType, string> _eventTypeToActionMap = new()
     {
         { SubscriptionEventType.ScanAvailableEvent, Xd.ScanService.CallbackActions.ScanAvailableEvent },
-        {
-            SubscriptionEventType.ScannerElementsChangeEvent,
-            Xd.ScanService.CallbackActions.ScannerElementsChangeEvent
-        },
-        {
-            SubscriptionEventType.ScannerStatusSummaryEvent,
-            Xd.ScanService.CallbackActions.ScannerStatusSummaryEvent
-        },
+        { SubscriptionEventType.ScannerElementsChangeEvent, Xd.ScanService.CallbackActions.ScannerElementsChangeEvent },
+        { SubscriptionEventType.ScannerStatusSummaryEvent, Xd.ScanService.CallbackActions.ScannerStatusSummaryEvent },
         {
             SubscriptionEventType.ScannerStatusConditionEvent,
             Xd.ScanService.CallbackActions.ScannerStatusConditionEvent
@@ -44,54 +36,99 @@ internal class WsEventingClientService(
         IEnumerable<ScanDestination> scanDestinations
     )
     {
-        await using var client = WsEventingClient.Create(scanServiceAddress, logger);
+        var request = CreateSubscribeEnvelope(
+            scanServiceAddress,
+            _eventTypeToActionMap[eventType],
+            scanDestinations
+        );
 
-        var soapResponse =
-            await client.SubscribeAsync(CreateSubscribeRequest(_eventTypeToActionMap[eventType], scanDestinations));
+        var response = await soapHttpClient.SendAsync(scanServiceAddress, request);
+        var subscribeResponse = SoapEnvelope.GetBody(response.Envelope).Element(SoapEnvelope.Wse + "SubscribeResponse")
+                                ?? throw new InvalidOperationException("Missing SubscribeResponse element");
+
+        var identifier = subscribeResponse
+                             .Element(SoapEnvelope.Wse + "SubscriptionManager")
+                             ?.Element(SoapEnvelope.Wsa + "ReferenceParameters")
+                             ?.Element(SoapEnvelope.Wse + "Identifier")
+                             ?.Value.Trim()
+                         ?? throw new InvalidOperationException("SubscribeResponse is missing SubscriptionManager Identifier");
+
+        var expiresText = subscribeResponse.Element(SoapEnvelope.Wse + "Expires")?.Value.Trim();
+        var expires = !string.IsNullOrEmpty(expiresText)
+            ? DateTime.UtcNow + XmlConvert.ToTimeSpan(expiresText)
+            : DateTime.MaxValue;
+
+        var tokens = subscribeResponse
+                         .Element(SoapEnvelope.Wscn + "DestinationResponses")
+                         ?.Elements(SoapEnvelope.Wscn + "DestinationResponse")
+                         .Select(el => (
+                             Context: el.Element(SoapEnvelope.Wscn + "ClientContext")?.Value.Trim(),
+                             Token: el.Element(SoapEnvelope.Wscn + "DestinationToken")?.Value.Trim()
+                         ))
+                         .Where(e => !string.IsNullOrEmpty(e.Context) && !string.IsNullOrEmpty(e.Token))
+                         .ToImmutableDictionary(e => e.Context!, e => e.Token!)
+                     ?? ImmutableDictionary<string, string>.Empty;
 
         return new Subscription
         {
-            Identifier = soapResponse.SubscriptionManager.ReferenceParameters!.Identifier,
-            Expires = soapResponse.Expires != null
-                ? DateTime.UtcNow + XmlConvert.ToTimeSpan(soapResponse.Expires)
-                : DateTime.MaxValue,
-            DestinationTokens = soapResponse.DestinationResponses?.DestinationResponse?.ToDictionary(
-                    e => e.ClientContext.Value,
-                    e => e.DestinationToken.Value
-                )
-                .ToImmutableDictionary() ?? ImmutableDictionary<string, string>.Empty
+            Identifier = identifier,
+            Expires = expires,
+            DestinationTokens = tokens
         };
     }
 
     public async Task<DateTime> RenewSubscriptionAsync(string scanServiceAddress, string subscriptionIdentifier)
     {
-        await using var client = WsEventingClient.Create(scanServiceAddress, logger);
-
         var expires = XmlConvert.ToString(TimeSpan.FromSeconds(hostConfiguration.Value.SubscriptionRenewInterval));
-        var renewRequest = new RenewRequest
-        {
-            Identifier = subscriptionIdentifier,
-            Expires = expires
-        };
+        var body = new XElement(
+            SoapEnvelope.Wse + "Renew",
+            new XElement(SoapEnvelope.Wse + "Expires", expires)
+        );
+        var identifierHeader = new XElement(
+            SoapEnvelope.Wse + "Identifier",
+            new XAttribute(SoapEnvelope.S + "mustUnderstand", "1"),
+            subscriptionIdentifier
+        );
 
-        var soapResponse = await client.RenewAsync(renewRequest);
+        var request = SoapEnvelope.CreateRequest(
+            Xd.Eventing.Actions.Renew,
+            to: scanServiceAddress,
+            bodyContent: body,
+            extraHeaders: [identifierHeader],
+            extraNamespaces: [("wse", SoapEnvelope.Wse)]
+        );
 
-        return soapResponse.Expires != null
-            ? DateTime.UtcNow + XmlConvert.ToTimeSpan(soapResponse.Expires)
+        var response = await soapHttpClient.SendAsync(scanServiceAddress, request);
+        var renewResponse = SoapEnvelope.GetBody(response.Envelope).Element(SoapEnvelope.Wse + "RenewResponse");
+        var expiresText = renewResponse?.Element(SoapEnvelope.Wse + "Expires")?.Value.Trim();
+
+        return !string.IsNullOrEmpty(expiresText)
+            ? DateTime.UtcNow + XmlConvert.ToTimeSpan(expiresText)
             : DateTime.MaxValue;
     }
 
     public async Task UnsubscribeAsync(string scanServiceAddress, string subscriptionIdentifier)
     {
-        await using var client = WsEventingClient.Create(scanServiceAddress, logger);
+        var identifierHeader = new XElement(
+            SoapEnvelope.Wse + "Identifier",
+            new XAttribute(SoapEnvelope.S + "mustUnderstand", "1"),
+            subscriptionIdentifier
+        );
 
-        var unsubscribeRequest = new UnsubscribeRequest { Identifier = subscriptionIdentifier };
+        var request = SoapEnvelope.CreateRequest(
+            Xd.Eventing.Actions.Unsubscribe,
+            to: scanServiceAddress,
+            bodyContent: new XElement(SoapEnvelope.Wse + "Unsubscribe"),
+            extraHeaders: [identifierHeader],
+            extraNamespaces: [("wse", SoapEnvelope.Wse)]
+        );
 
-        await client.UnsubscribeAsync(unsubscribeRequest);
+        await soapHttpClient.SendAsync(scanServiceAddress, request, allowEmptyResponse: true);
     }
 
-    private SubscribeRequest CreateSubscribeRequest(
-        string subscriptionEventType,
+    internal XDocument CreateSubscribeEnvelope(
+        string scanServiceAddress,
+        string subscriptionEventAction,
         IEnumerable<ScanDestination> destinations
     )
     {
@@ -100,45 +137,54 @@ internal class WsEventingClientService(
         var soapEndpointPath = hostConfiguration.Value.ScanEndpoint;
 
         var endpoint = $"http://{hostIp}:{listenPort}{soapEndpointPath}";
-        var uniqueId = new UniqueId();
+        var subscriptionClientId = $"urn:uuid:{Guid.NewGuid()}";
         var expires = XmlConvert.ToString(TimeSpan.FromSeconds(hostConfiguration.Value.SubscriptionRenewInterval));
 
-        var subscribeRequest = new SubscribeRequest
-        {
-            EndTo = new EndpointReference<EventingReferenceParameters, ReferenceProperties>
-            {
-                Address = endpoint,
-                ReferenceParameters = new EventingReferenceParameters { Identifier = uniqueId.ToString() }
-            },
-            Delivery = new Delivery
-            {
-                Mode = Xd.Eventing.DeliveryModesPush,
-                NotifyTo = new EndpointReference<EventingReferenceParameters, ReferenceProperties>
-                {
-                    Address = endpoint,
-                    ReferenceParameters = new EventingReferenceParameters { Identifier = uniqueId.ToString() }
-                }
-            },
-            Filter = new Filter
-            {
-                Dialect = Xd.DeviceProfile.DialectAction,
-                Text = [subscriptionEventType]
-            },
-            ScanDestinations = new ScanDestinationsType(),
-            Expires = expires
-        };
+        var scanDestinations = new XElement(
+            SoapEnvelope.Wscn + "ScanDestinations",
+            destinations.Select(d => new XElement(
+                SoapEnvelope.Wscn + "ScanDestination",
+                new XElement(SoapEnvelope.Wscn + "ClientDisplayName", d.DisplayName),
+                new XElement(SoapEnvelope.Wscn + "ClientContext", d.Id)
+            ))
+        );
 
-        foreach (var destination in destinations)
-        {
-            subscribeRequest.ScanDestinations.ScanDestination.Add(
-                new ScanDestinationBaseType
-                {
-                    ClientDisplayName = new String127ExtType { Value = destination.DisplayName },
-                    ClientContext = new String255ExtType { Value = destination.Id }
-                }
-            );
-        }
+        var body = new XElement(
+            SoapEnvelope.Wse + "Subscribe",
+            new XElement(
+                SoapEnvelope.Wse + "EndTo",
+                new XElement(SoapEnvelope.Wsa + "Address", endpoint),
+                new XElement(
+                    SoapEnvelope.Wsa + "ReferenceParameters",
+                    new XElement(SoapEnvelope.Wse + "Identifier", subscriptionClientId)
+                )
+            ),
+            new XElement(
+                SoapEnvelope.Wse + "Delivery",
+                new XAttribute("Mode", Xd.Eventing.DeliveryModesPush),
+                new XElement(
+                    SoapEnvelope.Wse + "NotifyTo",
+                    new XElement(SoapEnvelope.Wsa + "Address", endpoint),
+                    new XElement(
+                        SoapEnvelope.Wsa + "ReferenceParameters",
+                        new XElement(SoapEnvelope.Wse + "Identifier", subscriptionClientId)
+                    )
+                )
+            ),
+            new XElement(SoapEnvelope.Wse + "Expires", expires),
+            new XElement(
+                SoapEnvelope.Wse + "Filter",
+                new XAttribute("Dialect", Xd.DeviceProfile.DialectAction),
+                subscriptionEventAction
+            ),
+            scanDestinations
+        );
 
-        return subscribeRequest;
+        return SoapEnvelope.CreateRequest(
+            Xd.Eventing.Actions.Subscribe,
+            to: scanServiceAddress,
+            bodyContent: body,
+            extraNamespaces: [("wse", SoapEnvelope.Wse), ("wscn", SoapEnvelope.Wscn)]
+        );
     }
 }
