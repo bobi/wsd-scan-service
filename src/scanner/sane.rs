@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::config::{DEFAULT_TIMEOUT_SECS, SaneConfig};
 use crate::host::file_utils::{TempDirGuard, TempFileGuard};
-use crate::models::{RetrieveImageError, RetrievedImage, ScanJob, ScanTicket, is_adf_source};
+use crate::models::{InputSource, RetrieveImageError, RetrievedImage, ScanJob, ScanTicket};
 use crate::scanner::process::{ProcessError, replace_named_parameters, run_process};
 
 const JOB_EXPIRATION: Duration = Duration::from_secs(5 * 60);
@@ -62,7 +62,7 @@ impl SaneScanner {
             .next_job_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let is_batch = is_adf_source(ticket.input_source.as_deref());
+        let is_batch = ticket.input_source.as_ref().is_some_and(InputSource::is_adf);
         let images_to_transfer = if is_batch {
             ticket.images_to_transfer
         } else {
@@ -244,12 +244,11 @@ fn build_common_args(
         "Lineart" | "lineart" => "Lineart",
         other => other,
     };
-    let source = match ticket.input_source.as_deref() {
-        None | Some("Platen") => "Flatbed",
-        Some("ADF") => "Automatic Document Feeder",
-        Some("ADFDuplex") => "ADF Duplex",
-        Some(other) => other,
-    };
+    let source = ticket
+        .input_source
+        .as_ref()
+        .map(InputSource::as_sane_str)
+        .unwrap_or("Flatbed");
     let format = sane_cfg.format.as_deref().unwrap_or(match ticket.format.as_str() {
         "png" => "png",
         "jfif" => "jpeg",
@@ -470,7 +469,7 @@ mod tests {
         }));
 
         let ticket = ScanTicket {
-            input_source: Some("ADF".to_string()),
+            input_source: Some(InputSource::Adf),
             images_to_transfer: 0,
             ..ScanTicket::default()
         };

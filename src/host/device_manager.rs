@@ -12,14 +12,14 @@ use crate::config::{AppConfig, ScanProfile};
 use crate::host::removal_tracker::DeviceRemovalTracker;
 use crate::host::repository::DeviceRepository;
 use crate::models::{
-    AppSequence, Device, DeviceHandler, ScanDestination, ScanDeviceMetadata, ScanTicket,
-    ScannerConfiguration, Subscription, SubscriptionEndHandler, SubscriptionEventType,
+    AppSequence, Device, DeviceHandler, InputSource, ScanDestination, ScanDeviceMetadata,
+    ScanTicket, ScannerConfiguration, Subscription, SubscriptionEndHandler, SubscriptionEventType,
     WsdDeviceClient, select_preferred_format, snap_resolution,
 };
 use crate::wsd::eventing;
 
 pub struct DeviceManager {
-    config: AppConfig,
+    config: Arc<AppConfig>,
     repository: Arc<DeviceRepository>,
     removal_tracker: Arc<DeviceRemovalTracker>,
     scanner: Arc<dyn WsdDeviceClient>,
@@ -30,7 +30,7 @@ pub struct DeviceManager {
 
 impl DeviceManager {
     pub fn new(
-        config: AppConfig,
+        config: Arc<AppConfig>,
         repository: Arc<DeviceRepository>,
         removal_tracker: Arc<DeviceRemovalTracker>,
         scanner: Arc<dyn WsdDeviceClient>,
@@ -602,9 +602,10 @@ fn build_scan_tickets(
                     .clone()
                     .unwrap_or_else(|| default_ticket.format.clone()),
             };
+            let input_source = p.source.as_deref().map(InputSource::parse);
             let resolution = match scanner_config {
                 Some(cfg) => {
-                    let supported = cfg.resolutions_for_source(p.source.as_deref());
+                    let supported = cfg.resolutions_for_source(input_source.as_ref());
                     let snapped = snap_resolution(p.resolution, supported);
                     if snapped != p.resolution {
                         debug!(
@@ -640,7 +641,7 @@ fn build_scan_tickets(
                 ScanTicket {
                     format,
                     quality: negotiated_quality,
-                    input_source: p.source.clone(),
+                    input_source,
                     content_type,
                     size_auto_detect: negotiated_auto_detect,
                     resolution,
@@ -726,7 +727,7 @@ mod tests {
         let tracker = Arc::new(DeviceRemovalTracker::new(Duration::from_millis(40)));
         let fake = Arc::new(FakeScanner::new());
         let manager = DeviceManager::new(
-            cfg,
+            Arc::new(cfg),
             Arc::clone(&repo),
             Arc::clone(&tracker),
             fake.clone(),
@@ -860,7 +861,7 @@ mod tests {
         let tracker = Arc::new(DeviceRemovalTracker::new(Duration::from_millis(40)));
         let fake = Arc::new(FakeScanner::new());
         let manager = DeviceManager::new(
-            cfg,
+            Arc::new(cfg),
             Arc::clone(&repo),
             Arc::clone(&tracker),
             fake.clone(),
@@ -932,7 +933,7 @@ mod tests {
             adf_resolutions: vec![150, 300],
         });
         let manager = DeviceManager::new(
-            cfg,
+            Arc::new(cfg),
             Arc::clone(&repo),
             Arc::clone(&tracker),
             fake.clone(),
@@ -963,7 +964,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let cfg = sample_config(dir.path().to_string_lossy().into_owned());
         let manager = DeviceManager::new(
-            cfg,
+            Arc::new(cfg),
             Arc::new(DeviceRepository::new()),
             Arc::new(DeviceRemovalTracker::new(Duration::from_millis(40))),
             Arc::new(FakeScanner::new()),

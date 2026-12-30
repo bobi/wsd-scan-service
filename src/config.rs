@@ -370,6 +370,15 @@ impl AppConfig {
             cfg.ip = resolve_host_ip(cfg.discovery.ipv6);
         }
 
+        let trimmed_ep = cfg.endpoint.trim();
+        if trimmed_ep.is_empty() {
+            cfg.endpoint = DEFAULT_ENDPOINT.to_string();
+        } else if !trimmed_ep.starts_with('/') {
+            cfg.endpoint = format!("/{trimmed_ep}");
+        } else if trimmed_ep.len() != cfg.endpoint.len() {
+            cfg.endpoint = trimmed_ep.to_string();
+        }
+
         // Assign compact ClientContext IDs ("p1", "p2", ...) so Subscribe envelopes stay well below
         // embedded MFP XML buffer limits (~2 KB on some scanners).
         for (idx, profile) in cfg.profiles.iter_mut().enumerate() {
@@ -380,6 +389,10 @@ impl AppConfig {
 
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn bind_ip(&self) -> Result<IpAddr> {
+        parse_bind_ip(&self.ip)
     }
 
     pub fn wsd_enabled(&self) -> bool {
@@ -393,6 +406,10 @@ impl AppConfig {
     pub fn validate(&self) -> Result<()> {
         if !self.wsd_enabled() && !self.mfnp_enabled() {
             bail!("At least one scan protocol must be enabled ([wsd] or [mfnp])");
+        }
+
+        if self.wsd_enabled() {
+            let _ = self.bind_ip()?;
         }
 
         if self.subscription_ttl == 0 {
@@ -450,6 +467,16 @@ impl AppConfig {
 
         Ok(())
     }
+}
+
+/// Parses a configured IP address (allowing optional IPv6 `[...]` brackets).
+pub fn parse_bind_ip(raw: &str) -> Result<IpAddr> {
+    let bare = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    bare.parse::<IpAddr>()
+        .with_context(|| format!("Invalid listen IP address '{raw}'"))
 }
 
 pub fn resolve_host_ip(prefer_ipv6: bool) -> String {
@@ -576,5 +603,45 @@ mod tests {
         };
         let err = AppConfig::load_with_provider(&cli, Figment::new()).unwrap_err();
         assert!(err.to_string().contains("subscription_ttl"));
+    }
+
+    #[test]
+    fn invalid_ip_is_rejected_and_endpoint_is_normalized() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_ip_path = dir.path().join("bad-ip.toml");
+        std::fs::write(
+            &bad_ip_path,
+            format!("ip = \"not-an-ip\"\noutput_dir = {:?}\n", dir.path()),
+        )
+        .unwrap();
+        let err = AppConfig::load_with_provider(
+            &CliArgs {
+                config: bad_ip_path,
+                ..Default::default()
+            },
+            Figment::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Invalid listen IP"));
+
+        let ep_path = dir.path().join("ep.toml");
+        std::fs::write(
+            &ep_path,
+            format!(
+                "ip = \"[127.0.0.1]\"\nendpoint = \"wsd/custom\"\noutput_dir = {:?}\n",
+                dir.path()
+            ),
+        )
+        .unwrap();
+        let cfg = AppConfig::load_with_provider(
+            &CliArgs {
+                config: ep_path,
+                ..Default::default()
+            },
+            Figment::new(),
+        )
+        .unwrap();
+        assert_eq!(cfg.endpoint, "/wsd/custom");
+        assert_eq!(cfg.bind_ip().unwrap(), "127.0.0.1".parse::<IpAddr>().unwrap());
     }
 }

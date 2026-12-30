@@ -77,7 +77,8 @@ impl WsScanClient {
     ) -> Result<ScanJob> {
         let input_source_xml = ticket
             .input_source
-            .as_deref()
+            .as_ref()
+            .map(|s| s.as_wsd_str())
             .filter(|s| !s.is_empty())
             .map(|s| format!("<wscn:InputSource>{}</wscn:InputSource>", xml_escape(s)))
             .unwrap_or_default();

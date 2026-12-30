@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,12 +48,12 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = CliArgs::parse();
-    let config = AppConfig::load(&cli)?;
+    let config = Arc::new(AppConfig::load(&cli)?);
 
     info!(
         path = %cli.config.display(),
         "Loaded Configuration:\n{}",
-        toml::to_string_pretty(&config)?
+        toml::to_string_pretty(config.as_ref())?
     );
 
     let wsd_enabled = config.wsd_enabled();
@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
         soap_client,
         Arc::clone(&sane_scanner),
         converter.clone(),
-        config.clone(),
+        Arc::clone(&config),
     ));
     let wsd_client: Arc<dyn WsdDeviceClient> = ws_scanner.clone();
     let scan_executor: Arc<dyn ScanExecutor> = ws_scanner;
@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
     // Shared job queue & SANE expiration loop
     let repository = Arc::new(DeviceRepository::new());
     let (scan_job_manager, scan_job_rx) = ScanJobManager::new(
-        config.clone(),
+        Arc::clone(&config),
         Arc::clone(&repository),
         Arc::clone(&scan_executor),
         cancel.clone(),
@@ -101,13 +101,13 @@ async fn main() -> Result<()> {
             config.removal_grace_ms,
         )));
         let device_manager = Arc::new(DeviceManager::new(
-            config.clone(),
+            Arc::clone(&config),
             Arc::clone(&repository),
             Arc::clone(&removal_tracker),
             Arc::clone(&wsd_client),
         ));
         let renew_service = Arc::new(SubscriptionRenewService::new(
-            config.clone(),
+            Arc::clone(&config),
             Arc::clone(&repository),
             Arc::clone(&wsd_client),
         ));
@@ -130,13 +130,7 @@ async fn main() -> Result<()> {
         let job_starter: Arc<dyn ScanJobStarter> = scan_job_manager.clone();
         let subscription_end_handler: Arc<dyn SubscriptionEndHandler> = device_manager.clone();
         let app = build_callback_router(&config.endpoint, job_starter, subscription_end_handler);
-        let bind_ip: IpAddr = config
-            .ip
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse()
-            .with_context(|| format!("Invalid listen IP address '{}'", config.ip))?;
+        let bind_ip = config.bind_ip()?;
         let bind_addr = SocketAddr::new(bind_ip, config.port);
 
         let listener = TcpListener::bind(bind_addr)

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Months, NaiveDateTime, Utc};
@@ -15,11 +16,11 @@ use crate::wsd::{devprof, eventing, scan, wsa};
 #[derive(Clone)]
 pub struct WsEventingClient {
     soap: SoapHttpClient,
-    config: AppConfig,
+    config: Arc<AppConfig>,
 }
 
 impl WsEventingClient {
-    pub fn new(soap: SoapHttpClient, config: AppConfig) -> Self {
+    pub fn new(soap: SoapHttpClient, config: Arc<AppConfig>) -> Self {
         Self { soap, config }
     }
 
@@ -650,7 +651,7 @@ mod tests {
             profiles: vec![],
             discovery: crate::config::DiscoveryConfig::default(),
         };
-        let client = WsEventingClient::new(SoapHttpClient::new().unwrap(), cfg);
+        let client = WsEventingClient::new(SoapHttpClient::new().unwrap(), Arc::new(cfg));
         let dests = vec![ScanDestination {
             id: "ctx-1".to_string(),
             display_name: "Scan 300".to_string(),

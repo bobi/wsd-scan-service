@@ -33,7 +33,7 @@ pub struct WsScanner {
     ws_scan: WsScanClient,
     sane: Arc<SaneScanner>,
     converter: ImageConverterService,
-    config: AppConfig,
+    config: Arc<AppConfig>,
 }
 
 impl WsScanner {
@@ -41,10 +41,10 @@ impl WsScanner {
         soap: SoapHttpClient,
         sane: Arc<SaneScanner>,
         converter: ImageConverterService,
-        config: AppConfig,
+        config: Arc<AppConfig>,
     ) -> Self {
         let ws_scan = WsScanClient::new(soap.clone(), config.wsd.as_ref());
-        let eventing = WsEventingClient::new(soap.clone(), config.clone());
+        let eventing = WsEventingClient::new(soap.clone(), Arc::clone(&config));
         let transfer = WsTransferClient::new(soap);
         Self {
             eventing,

@@ -29,7 +29,7 @@ use wsd_scan_service::mfnp::{
     MFNP_SUBCMD_UNREGISTER, MFNP_TYPE_RESP, encode_header, run_mfnp,
 };
 use wsd_scan_service::models::{
-    AppSequence, DeviceHandler, DirectScanJobStarter, RetrievedImage, ScanDestination,
+    AppSequence, DeviceHandler, DirectScanJobStarter, InputSource, RetrievedImage, ScanDestination,
     ScanExecutor, ScanJobStarter, ScanTicket, SubscriptionEndHandler, SubscriptionEventType,
 };
 use wsd_scan_service::scanner::callback::build_callback_router;
@@ -288,7 +288,7 @@ async fn ws_transfer_eventing_and_scan_clients_http_roundtrip() {
         discovery: DiscoveryConfig::default(),
     };
 
-    let eventing = WsEventingClient::new(soap.clone(), svc_cfg.clone());
+    let eventing = WsEventingClient::new(soap.clone(), Arc::new(svc_cfg.clone()));
     let before = Utc::now();
     let sub = eventing
         .subscribe(
@@ -317,7 +317,7 @@ async fn ws_transfer_eventing_and_scan_clients_http_roundtrip() {
             "dest-tok",
             &ScanTicket {
                 resolution: 600,
-                input_source: Some("Platen".to_string()),
+                input_source: Some(InputSource::Platen),
                 ..ScanTicket::default()
             },
         )
@@ -782,6 +782,7 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
         }],
     );
 
+    let cfg = Arc::new(cfg);
     let cancel = CancellationToken::new();
     let soap = SoapHttpClient::new().unwrap();
     let sane = Arc::new(SaneScanner::new(None));
@@ -1030,6 +1031,7 @@ async fn callback_http_server_enforces_soap12_faults_and_handles_subscription_en
     );
 
     let cancel = CancellationToken::new();
+    let cfg = Arc::new(cfg);
     let soap = SoapHttpClient::new().unwrap();
     let scanner = Arc::new(WsScanner::new(
         soap,
@@ -1421,6 +1423,7 @@ async fn subscription_renew_http_preserves_epr_recovers_on_unable_to_renew_and_h
         }],
     );
 
+    let cfg = Arc::new(cfg);
     let soap = SoapHttpClient::new().unwrap();
     let scanner = Arc::new(WsScanner::new(
         soap,
@@ -1642,6 +1645,7 @@ async fn multi_xaddr_fallback_png_format_negotiation_and_get_elements_fault_tole
     );
 
     let cancel = CancellationToken::new();
+    let cfg = Arc::new(cfg);
     let soap = SoapHttpClient::new().unwrap();
     let scanner = Arc::new(WsScanner::new(
         soap,
@@ -1902,6 +1906,7 @@ async fn background_converter_pipelines_pages_and_drains_on_graceful_shutdown() 
     });
 
     let cancel = CancellationToken::new();
+    let cfg = Arc::new(cfg);
     let soap = SoapHttpClient::new().unwrap();
     let scanner = Arc::new(WsScanner::new(
         soap,
@@ -2096,6 +2101,7 @@ async fn ipv6_loopback_end_to_end_callback_and_repository_matching() {
     cfg.discovery.ipv6 = true;
 
     let cancel = CancellationToken::new();
+    let cfg = Arc::new(cfg);
     let soap = SoapHttpClient::new().unwrap();
     let scanner = Arc::new(WsScanner::new(
         soap,
@@ -2376,6 +2382,7 @@ async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
         profiles.clone(),
     );
     app_cfg.sane = Some(sane_cfg.clone());
+    let app_cfg = Arc::new(app_cfg);
 
     let cancel = CancellationToken::new();
     let sane_scanner = Arc::new(SaneScanner::new(Some(sane_cfg.clone())));

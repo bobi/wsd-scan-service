@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 
 use crate::config::{MFNP_MAX_NAME_LEN, MfnpConfig, ScanProfile};
-use crate::models::{ScanTicket, is_adf_source};
+use crate::models::{InputSource, ScanTicket};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMfnpClient {
@@ -159,17 +159,19 @@ pub fn resolve_clients(
 }
 
 pub fn build_scan_ticket(profile: &ScanProfile) -> ScanTicket {
+    let input_source = profile.source.as_deref().map(InputSource::parse);
+    let images_to_transfer = if input_source.as_ref().is_some_and(InputSource::is_adf) {
+        0
+    } else {
+        1
+    };
     ScanTicket {
         format: profile.format.clone().unwrap_or_else(|| "jfif".to_string()),
         quality: 100,
-        input_source: profile.source.clone(),
+        input_source,
         content_type: profile.mode.clone().unwrap_or_else(|| "Photo".to_string()),
         size_auto_detect: true,
-        images_to_transfer: if is_adf_source(profile.source.as_deref()) {
-            0
-        } else {
-            1
-        },
+        images_to_transfer,
         resolution: profile.resolution,
         image_converter: profile.converter.clone(),
     }

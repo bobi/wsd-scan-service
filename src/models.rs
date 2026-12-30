@@ -19,10 +19,59 @@ pub struct ScanDestination {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputSource {
+    Platen,
+    Adf,
+    AdfDuplex,
+    Other(String),
+}
+
+impl InputSource {
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("Platen") || trimmed.eq_ignore_ascii_case("Flatbed") {
+            Self::Platen
+        } else if trimmed.eq_ignore_ascii_case("ADF")
+            || trimmed.eq_ignore_ascii_case("Automatic Document Feeder")
+        {
+            Self::Adf
+        } else if trimmed.eq_ignore_ascii_case("ADFDuplex")
+            || trimmed.eq_ignore_ascii_case("ADF Duplex")
+        {
+            Self::AdfDuplex
+        } else {
+            Self::Other(trimmed.to_string())
+        }
+    }
+
+    pub fn is_adf(&self) -> bool {
+        matches!(self, Self::Adf | Self::AdfDuplex)
+    }
+
+    pub fn as_wsd_str(&self) -> &str {
+        match self {
+            Self::Platen => "Platen",
+            Self::Adf => "ADF",
+            Self::AdfDuplex => "ADFDuplex",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+
+    pub fn as_sane_str(&self) -> &str {
+        match self {
+            Self::Platen => "Flatbed",
+            Self::Adf => "Automatic Document Feeder",
+            Self::AdfDuplex => "ADF Duplex",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanTicket {
     pub format: String,
     pub quality: u32,
-    pub input_source: Option<String>,
+    pub input_source: Option<InputSource>,
     pub content_type: String,
     pub size_auto_detect: bool,
     pub images_to_transfer: u32,
@@ -58,26 +107,14 @@ pub struct ScannerConfiguration {
 impl ScannerConfiguration {
     /// Returns the supported square DPIs for the given input source (falling back to platen
     /// resolutions when ADF resolutions are absent).
-    pub fn resolutions_for_source(&self, source: Option<&str>) -> &[u32] {
-        let is_adf = source.is_some_and(|s| {
-            s.eq_ignore_ascii_case("ADF") || s.eq_ignore_ascii_case("ADFDuplex")
-        });
+    pub fn resolutions_for_source(&self, source: Option<&InputSource>) -> &[u32] {
+        let is_adf = source.is_some_and(InputSource::is_adf);
         if is_adf && !self.adf_resolutions.is_empty() {
             &self.adf_resolutions
         } else {
             &self.platen_resolutions
         }
     }
-}
-
-/// Returns `true` when the input source selects an automatic document feeder (simplex or duplex).
-pub fn is_adf_source(source: Option<&str>) -> bool {
-    source.is_some_and(|s| {
-        s.eq_ignore_ascii_case("ADF")
-            || s.eq_ignore_ascii_case("ADFDuplex")
-            || s.eq_ignore_ascii_case("Automatic Document Feeder")
-            || s.eq_ignore_ascii_case("ADF Duplex")
-    })
 }
 
 /// Snaps `requested` DPI to the nearest scanner-supported value `>= requested`, or to the highest

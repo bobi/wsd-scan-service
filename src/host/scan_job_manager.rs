@@ -15,9 +15,8 @@ use crate::config::AppConfig;
 use crate::host::file_utils::{TempFileGuard, move_to_unique_file};
 use crate::host::repository::DeviceRepository;
 use crate::models::{
-    DirectScanJobStarter, RetrieveImageError, RetrievedImage, ScanExecutor, ScanJob,
-    ScanJobStarter, ScanTicket, SubscriptionEventType, format_to_extension, is_adf_source,
-    snap_resolution,
+    DirectScanJobStarter, InputSource, RetrieveImageError, RetrievedImage, ScanExecutor, ScanJob,
+    ScanJobStarter, ScanTicket, SubscriptionEventType, format_to_extension, snap_resolution,
 };
 
 pub struct QueuedScanJob {
@@ -38,7 +37,7 @@ struct PostProcessItem {
 }
 
 pub struct ScanJobManager {
-    config: AppConfig,
+    config: Arc<AppConfig>,
     repository: Arc<DeviceRepository>,
     scanner: Arc<dyn ScanExecutor>,
     tx: mpsc::Sender<QueuedScanJob>,
@@ -48,7 +47,7 @@ pub struct ScanJobManager {
 
 impl ScanJobManager {
     pub fn new(
-        config: AppConfig,
+        config: Arc<AppConfig>,
         repository: Arc<DeviceRepository>,
         scanner: Arc<dyn ScanExecutor>,
         cancel: CancellationToken,
@@ -320,13 +319,13 @@ impl ScanJobStarter for ScanJobManager {
             .cloned()
             .unwrap_or_default();
         if let Some(src) = input_source {
-            ticket.input_source = Some(src);
+            ticket.input_source = Some(InputSource::parse(&src));
             if let Some(cfg) = &device.scanner_config {
-                let supported = cfg.resolutions_for_source(ticket.input_source.as_deref());
+                let supported = cfg.resolutions_for_source(ticket.input_source.as_ref());
                 ticket.resolution = snap_resolution(ticket.resolution, supported);
             }
         }
-        if is_adf_source(ticket.input_source.as_deref()) {
+        if ticket.input_source.as_ref().is_some_and(InputSource::is_adf) {
             ticket.images_to_transfer = 0;
         }
 
@@ -379,7 +378,7 @@ impl DirectScanJobStarter for ScanJobManager {
         mut ticket: ScanTicket,
         backend: Arc<dyn ScanExecutor>,
     ) -> oneshot::Receiver<()> {
-        if is_adf_source(ticket.input_source.as_deref()) {
+        if ticket.input_source.as_ref().is_some_and(InputSource::is_adf) {
             ticket.images_to_transfer = 0;
         }
 
@@ -465,7 +464,8 @@ mod tests {
         repo.add(dev);
 
         let cancel = CancellationToken::new();
-        let (manager, rx) = ScanJobManager::new(cfg, Arc::clone(&repo), fake.clone(), cancel.clone());
+        let (manager, rx) =
+            ScanJobManager::new(Arc::new(cfg), Arc::clone(&repo), fake.clone(), cancel.clone());
         let proc_task = tokio::spawn(Arc::clone(&manager).run_processor(rx));
 
         manager.start_new_job(
@@ -542,7 +542,8 @@ mod tests {
         repo.add(dev);
 
         let cancel = CancellationToken::new();
-        let (manager, rx) = ScanJobManager::new(cfg, Arc::clone(&repo), fake.clone(), cancel.clone());
+        let (manager, rx) =
+            ScanJobManager::new(Arc::new(cfg), Arc::clone(&repo), fake.clone(), cancel.clone());
         let proc_task = tokio::spawn(Arc::clone(&manager).run_processor(rx));
 
         // Match device strictly via client_subscription_id even when peer IP differs (e.g. NAT/dual-stack)
@@ -620,7 +621,8 @@ mod tests {
         repo.add(dev);
 
         let cancel = CancellationToken::new();
-        let (manager, rx) = ScanJobManager::new(cfg, Arc::clone(&repo), fake.clone(), cancel.clone());
+        let (manager, rx) =
+            ScanJobManager::new(Arc::new(cfg), Arc::clone(&repo), fake.clone(), cancel.clone());
         let proc_task = tokio::spawn(Arc::clone(&manager).run_processor(rx));
 
         manager.start_new_job(

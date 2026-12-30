@@ -21,7 +21,7 @@ enum RenewOutcome {
 }
 
 pub struct SubscriptionRenewService {
-    config: AppConfig,
+    config: Arc<AppConfig>,
     repository: Arc<DeviceRepository>,
     scanner: Arc<dyn WsdDeviceClient>,
     failure_starts: Mutex<HashMap<String, DateTime<Utc>>>,
@@ -29,7 +29,7 @@ pub struct SubscriptionRenewService {
 
 impl SubscriptionRenewService {
     pub fn new(
-        config: AppConfig,
+        config: Arc<AppConfig>,
         repository: Arc<DeviceRepository>,
         scanner: Arc<dyn WsdDeviceClient>,
     ) -> Self {
@@ -270,7 +270,8 @@ mod tests {
         repo.add(expiring);
         repo.add(fresh);
 
-        let renew_svc = SubscriptionRenewService::new(cfg, Arc::clone(&repo), fake.clone());
+        let renew_svc =
+            SubscriptionRenewService::new(Arc::new(cfg), Arc::clone(&repo), fake.clone());
         renew_svc.check_and_renew_once(&CancellationToken::new()).await;
 
         assert_eq!(*fake.renewed.lock().unwrap(), vec!["sub-expiring".to_string()]);
@@ -304,7 +305,8 @@ mod tests {
         );
         repo.add(dev);
 
-        let renew_svc = SubscriptionRenewService::new(cfg, Arc::clone(&repo), fake.clone());
+        let renew_svc =
+            SubscriptionRenewService::new(Arc::new(cfg), Arc::clone(&repo), fake.clone());
         renew_svc.check_and_renew_once(&CancellationToken::new()).await;
 
         let updated = repo.get_by_id("rebooted").unwrap();
