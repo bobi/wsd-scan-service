@@ -1,0 +1,44 @@
+[package]
+name = "wsd-scan-service"
+version = "0.1.0"
+edition = "2024"
+description = "WSD (Web Services for Devices) Scan Service in Rust"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+chrono = "0.4"
+clap = { version = "4.6", features = ["derive", "env"] }
+figment = { version = "0.11", features = ["toml", "env"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+socket2 = "0.6"
+thiserror = "2.0"
+tokio = { version = "1", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tokio-util = "0.7"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,93 @@
+# Host IP advertised to scanners (optional; auto-detected when omitted)
+# ip = "192.168.8.175"
+port = 5000
+output_dir = "/app/scans"
+endpoint = "/wsd/scan"
+
+# Subscription & device lifecycle timings (optional)
+# subscription_ttl = 300
+# renew_check_interval = 10
+# renew_threshold = 60
+# removal_grace_ms = 10000
+
+[sane]
+enabled = true
+device = "pixma:MF220_{Ip}"
+format = "pnm"
+args = ["--calibrate", "Never", "--buffer-size=1024"]
+
+[sane.converters.default]
+command = "magick"
+args = [
+  "{InputPath}",
+  "-gamma", "2.2",
+  "-quality", "80",
+  "-sampling-factor", "4:2:0",
+  "-interlace", "Plane",
+  "-strip",
+  "JPG:{OutputPath}",
+]
+
+[sane.converters.autocrop]
+command = "sh"
+args = [
+  "{BaseDir}scripts/autocrop.sh",
+  "{InputPath}",
+  "JPG:{OutputPath}",
+  "-gamma", "2.2",
+  "-quality", "80",
+  "-sampling-factor", "4:2:0",
+  "-interlace", "Plane",
+  "-strip",
+]
+
+[wsd]
+enabled = true
+
+[wsd.converters.autocrop]
+command = "sh"
+args = [
+  "{BaseDir}scripts/autocrop.sh",
+  "JPG:{InputPath}",
+  "JPG:{OutputPath}",
+  "-quality", "80",
+  "-sampling-factor", "4:2:0",
+  "-interlace", "Plane",
+  "-strip",
+]
+
+# Optional: Canon MFNP push-scan over UDP 8610 (disabled by default; can run with or instead of [wsd]).
+# Requires [sane].device to be configured (scans are pulled via SANE scanimage).
+[mfnp]
+enabled = false
+# host = "192.168.8.20"   # optional; auto-discovers via UDP broadcast when omitted
+# port = 8610
+# poll_interval_ms = 4000
+# timeout_ms = 3000
+#
+# [[mfnp.clients]]
+# name = "Scan Server"    # shown on the Canon scanner's LCD (max 63 bytes)
+# [mfnp.clients.buttons]
+# # Keys: 1..4 or aliases: color, bw, custom1, custom2
+# color = "Scan to ... (300dpi)"
+# bw = "Scan to ... (300dpi, autocrop)"
+# custom1 = "Scan to ... (600dpi)"
+# custom2 = "Scan to ... (600dpi, autocrop)"
+
+[[profiles]]
+name = "Scan to ... (300dpi)"
+resolution = 300
+
+[[profiles]]
+name = "Scan to ... (600dpi)"
+resolution = 600
+
+[[profiles]]
+name = "Scan to ... (300dpi, autocrop)"
+resolution = 300
+converter = "autocrop"
+
+[[profiles]]
+name = "Scan to ... (600dpi, autocrop)"
+resolution = 600
+converter = "autocrop"

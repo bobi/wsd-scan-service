@@ -1,51 +1,40 @@
 # WsdScanService
 
-## Project Overview
+A lightweight Rust implementation of a **WSD (Web Services for Devices) Scan Service** client/receiver. It discovers WSD-capable scanners on the local network via WS-Discovery, registers scan profiles on the scanner panel via WS-Eventing, receives push scan requests over SOAP 1.2 / HTTP, retrieves images via WSD Scan (MTOM/XOP) or SANE (`scanimage`), and optionally runs image post-processing converters (e.g. ImageMagick / `scripts/autocrop.sh`).
 
-This project is a .NET-based implementation of a WSD (Web Services for Devices) Scan Service. It allows clients to discover and interact with scanners over the network using the WSD protocol. The solution is divided into several projects:
+## Building & Running
 
-*   **WsdScanService.Host:** The main application that hosts the WCF services and manages the scanner devices.
-*   **WsdScanService.Scanner:** Implements the core WSD Scan protocol using CoreWCF.
-*   **WsdScanService.Contracts:** Contains the data contracts and service interfaces for the WSD Scan protocol.
-*   **WsdScanService.Discovery:** Implements the WS-Discovery protocol for device discovery.
-*   **WsdScanService.Common:** Contains common utilities and extension methods used across the solution.
-
-The application is designed to be run as a containerized service using Docker.
-
-## Building and Running
-
-The project can be built and run using the .NET SDK and Docker.
-
-### Building the Docker Image
-
-To build the Docker image, run the following command from the root of the project:
+### Local Development
 
 ```bash
-docker build -t wsdscanservice .
+# Build
+cargo build
+
+# Run tests
+cargo test
+
+# Run with a config file
+RUST_LOG=info,wsd_scan_service=debug cargo run -- --config docker/config.toml
 ```
 
-### Running the Service
-
-The service can be run using Docker Compose:
+### Docker
 
 ```bash
-docker-compose up
+# Build image
+docker build -t wsdscanservice -f docker/Dockerfile .
+
+# Run with Docker Compose
+docker-compose -f docker/docker-compose.yaml up
+
+# Local build with Docker Compose
+docker-compose -f docker/docker-compose-local.yaml up
 ```
 
-The service will be available at the IP address and port specified in the `appsettings.json` file.
+> **Note:** `network_mode: host` is required so UDP multicast (WS-Discovery on port `3702`) works on the LAN.
 
-### Development
+## Configuration
 
-To run the project in a development environment, you can use the .NET SDK:
-
-```bash
-dotnet run --project WsdScanService.Host/WsdScanService.Host.csproj
-```
-
-## Development Conventions
-
-*   **Dependency Injection:** The project uses the built-in dependency injection container in .NET. Services are registered in the `Program.cs` file and in extension methods in each project.
-*   **Configuration:** The application is configured using `appsettings.json` files and environment variables.
-*   **Logging:** The project uses the standard .NET logging framework.
-*   **WCF:** The project uses CoreWCF for implementing the WSD Scan protocol.
-*   **WS-Discovery:** The project implements the WS-Discovery protocol for device discovery.
+Configuration is layered via `figment` + `clap` (higher priority overrides lower):
+1. `config.toml` (override path with `-c/--config <path>` or `WSD_CONFIG`) — see [docker/config.toml](docker/config.toml)
+2. Environment variables prefixed with `WSD_` (use `__` for nested tables, e.g. `WSD_OUTPUT_DIR=/app/scans`, `WSD_SANE__ENABLED=false`, `WSD_DISCOVERY__IPV6=true`)
+3. CLI flags (`--ip`, `--port`, `--output-dir`, `--endpoint`; run `cargo run -- --help` for full usage)
