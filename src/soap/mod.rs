@@ -3,7 +3,6 @@ pub mod mtom;
 
 use std::fmt;
 
-use quick_xml::escape::escape;
 use roxmltree::{Document, Node};
 use thiserror::Error;
 use uuid::Uuid;
@@ -50,7 +49,18 @@ impl fmt::Display for SoapFaultError {
 }
 
 pub fn xml_escape(input: &str) -> String {
-    escape(input).into_owned()
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub fn create_request(
@@ -250,6 +260,15 @@ pub fn check_fault(doc: &Document<'_>) -> Result<(), Box<SoapFaultError>> {
 mod tests {
     use super::*;
     use crate::wsd::transfer;
+
+    #[test]
+    fn xml_escape_escapes_all_five_xml_entities() {
+        assert_eq!(
+            xml_escape(r#"<tag attr="a&b" note='x>y'>"#),
+            "&lt;tag attr=&quot;a&amp;b&quot; note=&apos;x&gt;y&apos;&gt;"
+        );
+        assert_eq!(xml_escape("plain text 123"), "plain text 123");
+    }
 
     #[test]
     fn create_request_builds_valid_soap12_with_ws_addressing() {

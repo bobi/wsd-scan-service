@@ -42,7 +42,7 @@ This is a Rust (`tokio` + `axum` + `reqwest` + `roxmltree`) implementation of th
 |---|---|
 | **`src/main.rs`** | Entry point; loads config, wires services, handles graceful `SIGINT`/`SIGTERM` shutdown |
 | **`src/config.rs`** | Layered config via `clap` + `figment` (`config.toml` → `WSD_*` env → CLI flags), validation, host IP resolution |
-| **`src/models.rs`** | Shared domain structs (`Device`, `ScanTicket`, `ScanJob`, `Subscription`) and traits (`ScannerBackend`, `DeviceHandler`, `ScanJobStarter`) |
+| **`src/models.rs`** | Shared domain structs (`Device`, `InputSource`, `ScanTicket`, `ScanJob`, `Subscription`) and traits (`WsdDeviceClient`, `ScanExecutor`, `DeviceHandler`, `ScanJobStarter`, `DirectScanJobStarter`) |
 | **`src/wsd.rs`** | Centralized WSD/SOAP/WS-Discovery protocol namespaces, actions, and multicast constants |
 | **`src/soap/`** | SOAP 1.2 + WS-Addressing (August 2004) envelopes, `SoapHttpClient`, and `multipart/related` MTOM/XOP parser |
 | **`src/discovery/`** | WS-Discovery over UDP multicast (`239.255.255.250:3702` / `[ff02::c]:3702`), deduplication, Probe publisher, Hello/Bye/ProbeMatches/ResolveMatches parsing |
