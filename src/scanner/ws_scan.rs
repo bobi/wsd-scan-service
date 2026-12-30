@@ -1,13 +1,16 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use crate::config::{DEFAULT_TIMEOUT_SECS, WsdConfig};
-use crate::models::{ScanJob, ScanTicket, ScannerConfiguration, format_to_extension};
+use crate::models::{
+    RetrieveImageError, RetrievedImage, ScanJob, ScanTicket, ScannerConfiguration,
+    format_to_extension,
+};
+use crate::soap::SoapFaultError;
 use crate::soap::client::SoapHttpClient;
 use crate::soap::mtom::extract_binary_data;
 use crate::soap::{body_element, child_text, create_request, find_child, xml_escape};
@@ -182,7 +185,11 @@ impl WsScanClient {
     }
 
     /// Retrieves a single image into a temp file; caller owns and must delete it.
-    pub async fn retrieve_image(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<PathBuf> {
+    pub async fn retrieve_image(
+        &self,
+        scan_service_address: &str,
+        scan_job: &ScanJob,
+    ) -> std::result::Result<RetrievedImage, RetrieveImageError> {
         let seq = self.doc_counter.fetch_add(1, Ordering::Relaxed);
         let ext = scan_job
             .document_format
@@ -210,11 +217,16 @@ impl WsScanClient {
             &[("wscn", scan::NS)],
         );
 
-        let response = self
+        let response = match self
             .soap
             .send(scan_service_address, &request, Some(self.timeout), false)
-            .await?;
-        let doc = roxmltree::Document::parse(&response.envelope_xml)?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return classify_wsd_retrieve_error(err),
+        };
+        let doc = roxmltree::Document::parse(&response.envelope_xml)
+            .map_err(|e| RetrieveImageError::Other(e.into()))?;
         let resp_body = body_element(&doc)?;
         let retrieve_resp = find_child(resp_body, scan::NS, "RetrieveImageResponse")
             .ok_or_else(|| anyhow::anyhow!("Missing RetrieveImageResponse element"))?;
@@ -226,7 +238,9 @@ impl WsScanClient {
         };
 
         let Some(bytes) = image_bytes.filter(|b| !b.is_empty()) else {
-            bail!("Scanner returned no image data");
+            return Err(RetrieveImageError::Other(anyhow::anyhow!(
+                "Scanner returned no image data"
+            )));
         };
 
         let path = std::env::temp_dir().join(format!("scan-wsd-image-{}.{ext}", Uuid::new_v4()));
@@ -234,8 +248,31 @@ impl WsScanClient {
             .await
             .with_context(|| format!("Failed to write retrieved image to {}", path.display()))?;
 
-        Ok(path)
+        Ok(RetrievedImage::File(path))
     }
+}
+
+fn classify_wsd_retrieve_error(
+    err: anyhow::Error,
+) -> std::result::Result<RetrievedImage, RetrieveImageError> {
+    if let Some(fault) = err.downcast_ref::<SoapFaultError>() {
+        if fault.has_subcode(scan::NS, scan::fault::CLIENT_ERROR_NO_IMAGES_AVAILABLE) {
+            return Ok(RetrievedImage::NoMoreImages);
+        }
+        if matches!(
+            fault.subcode_local(),
+            Some(
+                scan::fault::CLIENT_ERROR_JOB_CANCELLED
+                    | scan::fault::CLIENT_ERROR_JOB_CANCELED
+                    | scan::fault::CLIENT_ERROR_JOB_ID_NOT_FOUND
+                    | scan::fault::SERVER_ERROR_JOB_CANCELED
+                    | scan::fault::SERVER_ERROR_JOB_CANCELLED
+            )
+        ) {
+            return Err(RetrieveImageError::JobAlreadyClosed(err));
+        }
+    }
+    Err(RetrieveImageError::Other(err))
 }
 
 pub(crate) fn parse_scanner_configuration(xml: &str) -> Result<Option<ScannerConfiguration>> {

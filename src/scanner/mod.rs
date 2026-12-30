@@ -10,14 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::config::{AppConfig, DEFAULT_TIMEOUT_SECS, SaneConfig};
 use crate::models::{
-    ScanDestination, ScanDeviceMetadata, ScanJob, ScanTicket, ScannerBackend, ScannerConfiguration,
-    Subscription, SubscriptionEventType,
+    RetrieveImageError, RetrievedImage, ScanDestination, ScanDeviceMetadata, ScanExecutor,
+    ScanJob, ScanTicket, ScannerConfiguration, Subscription, SubscriptionEventType,
+    WsdDeviceClient,
 };
 use crate::scanner::converter::ImageConverterService;
 use crate::scanner::sane::SaneScanner;
@@ -61,7 +62,7 @@ impl WsScanner {
 }
 
 #[async_trait]
-impl ScannerBackend for WsScanner {
+impl WsdDeviceClient for WsScanner {
     async fn subscribe(
         &self,
         scan_service_address: &str,
@@ -102,6 +103,10 @@ impl ScannerBackend for WsScanner {
             .get_scanner_configuration(scan_service_address)
             .await
     }
+}
+
+#[async_trait]
+impl ScanExecutor for WsScanner {
 
     async fn create_scan_job(
         &self,
@@ -137,7 +142,11 @@ impl ScannerBackend for WsScanner {
         }
     }
 
-    async fn retrieve_image(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<PathBuf> {
+    async fn retrieve_image(
+        &self,
+        scan_service_address: &str,
+        scan_job: &ScanJob,
+    ) -> std::result::Result<RetrievedImage, RetrieveImageError> {
         if self.use_sane_backend() {
             self.sane
                 .retrieve_image(scan_service_address, scan_job)
@@ -185,7 +194,7 @@ impl ScannerBackend for WsScanner {
     }
 }
 
-/// Direct SANE-only [`ScannerBackend`] used by Canon MFNP push-scan jobs so they always
+/// Direct SANE-only [`ScanExecutor`] used by Canon MFNP push-scan jobs so they always
 /// scan via SANE and `sane.converters`, even when `[sane].enabled = false` for WSD jobs.
 pub struct SaneScannerBackend {
     sane: Arc<SaneScanner>,
@@ -208,32 +217,7 @@ impl SaneScannerBackend {
 }
 
 #[async_trait]
-impl ScannerBackend for SaneScannerBackend {
-    async fn subscribe(
-        &self,
-        _scan_service_address: &str,
-        _event_type: SubscriptionEventType,
-        _scan_destinations: &[ScanDestination],
-    ) -> Result<Subscription> {
-        bail!("WS-Eventing subscribe is not supported by direct SANE backend")
-    }
-
-    async fn renew_subscription(&self, _subscription: &Subscription) -> Result<DateTime<Utc>> {
-        bail!("WS-Eventing renew is not supported by direct SANE backend")
-    }
-
-    async fn unsubscribe(&self, _subscription: &Subscription) -> Result<()> {
-        bail!("WS-Eventing unsubscribe is not supported by direct SANE backend")
-    }
-
-    async fn get_scan_device_metadata(
-        &self,
-        _device_id: &str,
-        _mex_address: &str,
-    ) -> Result<ScanDeviceMetadata> {
-        bail!("WS-Transfer metadata is not supported by direct SANE backend")
-    }
-
+impl ScanExecutor for SaneScannerBackend {
     async fn create_scan_job(
         &self,
         _scan_service_address: &str,
@@ -251,7 +235,11 @@ impl ScannerBackend for SaneScannerBackend {
         Ok(())
     }
 
-    async fn retrieve_image(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<PathBuf> {
+    async fn retrieve_image(
+        &self,
+        scan_service_address: &str,
+        scan_job: &ScanJob,
+    ) -> std::result::Result<RetrievedImage, RetrieveImageError> {
         self.sane
             .retrieve_image(scan_service_address, scan_job)
             .await

@@ -18,9 +18,16 @@ pub(crate) mod test_support {
 
     use crate::config::{AppConfig, DiscoveryConfig, ScanProfile};
     use crate::models::{
-        Device, ScanDestination, ScanDeviceMetadata, ScanJob, ScanTicket, ScannerBackend,
-        ScannerConfiguration, Subscription, SubscriptionEventType,
+        Device, RetrieveImageError, RetrievedImage, ScanDestination, ScanDeviceMetadata,
+        ScanExecutor, ScanJob, ScanTicket, ScannerConfiguration, Subscription,
+        SubscriptionEventType, WsdDeviceClient,
     };
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum FakeRetrieveFault {
+        NoMoreImages,
+        JobAlreadyClosed,
+    }
 
     #[derive(Default)]
     pub(crate) struct FakeScanner {
@@ -35,7 +42,7 @@ pub(crate) mod test_support {
         pub(crate) convert_delay_ms: AtomicU32,
         pub(crate) return_empty_file: AtomicBool,
         pub(crate) images_per_job: AtomicU32,
-        pub(crate) fault_after_images: Mutex<Option<(u32, String)>>,
+        pub(crate) fault_after_images: Mutex<Option<(u32, FakeRetrieveFault)>>,
         pub(crate) scanner_config: Mutex<Option<ScannerConfiguration>>,
     }
 
@@ -49,7 +56,7 @@ pub(crate) mod test_support {
     }
 
     #[async_trait]
-    impl ScannerBackend for FakeScanner {
+    impl WsdDeviceClient for FakeScanner {
         async fn subscribe(
             &self,
             scan_service_address: &str,
@@ -118,7 +125,10 @@ pub(crate) mod test_support {
         ) -> Result<Option<ScannerConfiguration>> {
             Ok(self.scanner_config.lock().unwrap().clone())
         }
+    }
 
+    #[async_trait]
+    impl ScanExecutor for FakeScanner {
         async fn create_scan_job(
             &self,
             _scan_service_address: &str,
@@ -152,30 +162,28 @@ pub(crate) mod test_support {
             &self,
             _scan_service_address: &str,
             _scan_job: &ScanJob,
-        ) -> Result<PathBuf> {
+        ) -> std::result::Result<RetrievedImage, RetrieveImageError> {
             let idx = self.retrieve_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some((after, subcode)) = self.fault_after_images.lock().unwrap().clone()
+            if let Some((after, fault)) = *self.fault_after_images.lock().unwrap()
                 && idx > after
             {
-                return Err(crate::soap::SoapFaultError {
-                    code: Some("s:Sender".to_string()),
-                    subcode: Some(format!("wscn:{subcode}")),
-                    subcode_namespace: Some(crate::wsd::scan::NS.to_string()),
-                    subcode_local: Some(subcode),
-                    reason: Some("Simulated fault".to_string()),
-                    detail: None,
-                }
-                .into());
+                return match fault {
+                    FakeRetrieveFault::NoMoreImages => Ok(RetrievedImage::NoMoreImages),
+                    FakeRetrieveFault::JobAlreadyClosed => Err(
+                        RetrieveImageError::JobAlreadyClosed(anyhow::anyhow!("Simulated cancel")),
+                    ),
+                };
             }
             let ext = if idx == 2 { ".png" } else { "" };
             let path =
                 std::env::temp_dir().join(format!("rust-wsd-img-{}{}", uuid::Uuid::new_v4(), ext));
             if self.return_empty_file.load(Ordering::Relaxed) {
-                std::fs::write(&path, [])?;
+                std::fs::write(&path, []).map_err(anyhow::Error::from)?;
             } else {
-                std::fs::write(&path, [0xFFu8, 0xD8, 0xFF, idx as u8])?;
+                std::fs::write(&path, [0xFFu8, 0xD8, 0xFF, idx as u8])
+                    .map_err(anyhow::Error::from)?;
             }
-            Ok(path)
+            Ok(RetrievedImage::File(path))
         }
 
         async fn convert_image(

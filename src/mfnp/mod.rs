@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::{MfnpConfig, ScanProfile};
-use crate::models::{DirectScanJobStarter, ScannerBackend};
+use crate::models::{DirectScanJobStarter, ScanExecutor};
 
 pub use mapping::{
     ResolvedMfnpClient, build_scan_ticket, button_label, parse_button_key, resolve_clients,
@@ -38,7 +38,7 @@ pub async fn run_mfnp(
     config: MfnpConfig,
     profiles: Vec<ScanProfile>,
     job_starter: Arc<dyn DirectScanJobStarter>,
-    sane_backend: Arc<dyn ScannerBackend>,
+    sane_backend: Arc<dyn ScanExecutor>,
     cancel: CancellationToken,
 ) -> Result<()> {
     let clients = resolve_clients(&config, &profiles)?;
@@ -106,7 +106,7 @@ struct MfnpClientSession {
     poll_interval: Duration,
     timeout: Duration,
     job_starter: Arc<dyn DirectScanJobStarter>,
-    sane_backend: Arc<dyn ScannerBackend>,
+    sane_backend: Arc<dyn ScanExecutor>,
     cancel: CancellationToken,
     seq: u32,
     cookie: Option<u32>,
@@ -126,7 +126,7 @@ impl MfnpClientSession {
         poll_interval: Duration,
         timeout: Duration,
         job_starter: Arc<dyn DirectScanJobStarter>,
-        sane_backend: Arc<dyn ScannerBackend>,
+        sane_backend: Arc<dyn ScanExecutor>,
         cancel: CancellationToken,
     ) -> Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")

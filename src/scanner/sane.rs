@@ -4,17 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use url::Url;
 use uuid::Uuid;
 
 use crate::config::{DEFAULT_TIMEOUT_SECS, SaneConfig};
-use crate::models::{ScanJob, ScanTicket, is_adf_source};
+use crate::models::{RetrieveImageError, RetrievedImage, ScanJob, ScanTicket, is_adf_source};
 use crate::scanner::process::{ProcessError, replace_named_parameters, run_process};
-use crate::soap::SoapFaultError;
-use crate::wsd::scan;
 
 const JOB_EXPIRATION: Duration = Duration::from_secs(5 * 60);
 /// SANE `SANE_STATUS_NO_DOCS` exit code returned by `scanimage --batch` when the ADF runs dry.
@@ -113,12 +111,20 @@ impl SaneScanner {
         }
     }
 
-    pub async fn retrieve_image(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<PathBuf> {
+    pub async fn retrieve_image(
+        &self,
+        scan_service_address: &str,
+        scan_job: &ScanJob,
+    ) -> std::result::Result<RetrievedImage, RetrieveImageError> {
         let Some(sane_cfg) = &self.config else {
-            bail!("Sane device is not configured");
+            return Err(RetrieveImageError::Other(anyhow!(
+                "Sane device is not configured"
+            )));
         };
         if sane_cfg.device.trim().is_empty() {
-            bail!("Sane device is not configured");
+            return Err(RetrieveImageError::Other(anyhow!(
+                "Sane device is not configured"
+            )));
         }
 
         enum Action {
@@ -131,7 +137,9 @@ impl SaneScanner {
         let action = {
             let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
             let Some(job) = guard.get_mut(&scan_job.job_token) else {
-                bail!("Scan job not found");
+                return Err(RetrieveImageError::JobAlreadyClosed(anyhow!(
+                    "Scan job not found"
+                )));
             };
 
             if job.scanned {
@@ -150,10 +158,11 @@ impl SaneScanner {
         };
 
         match action {
-            Action::ReturnFile(path) => Ok(path),
-            Action::NoMoreImages => Err(no_images_available_error()),
+            Action::ReturnFile(path) => Ok(RetrievedImage::File(path)),
+            Action::NoMoreImages => Ok(RetrievedImage::NoMoreImages),
             Action::RunSingle(ticket) => {
-                run_single_scan(sane_cfg, scan_service_address, &ticket).await
+                let path = run_single_scan(sane_cfg, scan_service_address, &ticket).await?;
+                Ok(RetrievedImage::File(path))
             }
             Action::RunBatch(ticket) => {
                 let mut files = match run_batch_scan(sane_cfg, scan_service_address, &ticket).await
@@ -162,43 +171,33 @@ impl SaneScanner {
                     Err(err) => {
                         let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
                         guard.remove(&scan_job.job_token);
-                        return Err(err);
+                        return Err(RetrieveImageError::Other(err));
                     }
                 };
 
                 let Some(first) = files.pop_front() else {
                     let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
                     guard.remove(&scan_job.job_token);
-                    return Err(no_images_available_error());
+                    return Ok(RetrievedImage::NoMoreImages);
                 };
 
                 let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
                 if let Some(job) = guard.get_mut(&scan_job.job_token) {
                     job.scanned = true;
                     job.pending_files = files;
-                    Ok(first)
+                    Ok(RetrievedImage::File(first))
                 } else {
                     let _ = std::fs::remove_file(&first);
                     for p in files {
                         let _ = std::fs::remove_file(p);
                     }
-                    bail!("Scan job was cancelled");
+                    Err(RetrieveImageError::JobAlreadyClosed(anyhow!(
+                        "Scan job was cancelled"
+                    )))
                 }
             }
         }
     }
-}
-
-fn no_images_available_error() -> anyhow::Error {
-    SoapFaultError {
-        code: Some("s:Sender".to_string()),
-        subcode: Some(format!("wscn:{}", scan::fault::CLIENT_ERROR_NO_IMAGES_AVAILABLE)),
-        subcode_namespace: Some(scan::NS.to_string()),
-        subcode_local: Some(scan::fault::CLIENT_ERROR_NO_IMAGES_AVAILABLE.to_string()),
-        reason: Some("No more pages available from SANE ADF".to_string()),
-        detail: None,
-    }
-    .into()
 }
 
 fn build_common_args(
@@ -454,26 +453,31 @@ mod tests {
         let job = scanner.create_scan_job(&ticket);
         assert_eq!(job.images_to_transfer, 0);
 
-        let p1 = scanner
+        let RetrievedImage::File(p1) = scanner
             .retrieve_image("http://192.168.8.20:80/wsd/scan", &job)
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected first batch page");
+        };
         assert_eq!(std::fs::read(&p1).unwrap(), b"page1");
         let _ = std::fs::remove_file(&p1);
 
-        let p2 = scanner
+        let RetrievedImage::File(p2) = scanner
             .retrieve_image("http://192.168.8.20:80/wsd/scan", &job)
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected second batch page");
+        };
         assert_eq!(std::fs::read(&p2).unwrap(), b"page2");
         let _ = std::fs::remove_file(&p2);
 
-        let err = scanner
+        let end = scanner
             .retrieve_image("http://192.168.8.20:80/wsd/scan", &job)
             .await
-            .unwrap_err();
-        let fault = err.downcast_ref::<SoapFaultError>().unwrap();
-        assert!(fault.has_subcode(scan::NS, scan::fault::CLIENT_ERROR_NO_IMAGES_AVAILABLE));
+            .unwrap();
+        assert_eq!(end, RetrievedImage::NoMoreImages);
 
         let logged = std::fs::read_to_string(&calls_log).unwrap();
         assert_eq!(logged.lines().count(), 1);

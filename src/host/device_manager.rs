@@ -12,8 +12,8 @@ use crate::host::removal_tracker::DeviceRemovalTracker;
 use crate::host::repository::DeviceRepository;
 use crate::models::{
     AppSequence, Device, DeviceHandler, ScanDestination, ScanDeviceMetadata, ScanTicket,
-    ScannerBackend, ScannerConfiguration, Subscription, SubscriptionEndHandler,
-    SubscriptionEventType, select_preferred_format, snap_resolution,
+    ScannerConfiguration, Subscription, SubscriptionEndHandler, SubscriptionEventType,
+    WsdDeviceClient, select_preferred_format, snap_resolution,
 };
 use crate::wsd::eventing;
 
@@ -21,7 +21,7 @@ pub struct DeviceManager {
     config: AppConfig,
     repository: Arc<DeviceRepository>,
     removal_tracker: Arc<DeviceRemovalTracker>,
-    scanner: Arc<dyn ScannerBackend>,
+    scanner: Arc<dyn WsdDeviceClient>,
     scan_destinations: Vec<ScanDestination>,
     device_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     retry_delay: Duration,
@@ -32,7 +32,7 @@ impl DeviceManager {
         config: AppConfig,
         repository: Arc<DeviceRepository>,
         removal_tracker: Arc<DeviceRemovalTracker>,
-        scanner: Arc<dyn ScannerBackend>,
+        scanner: Arc<dyn WsdDeviceClient>,
     ) -> Self {
         let scan_destinations = config
             .profiles
@@ -678,7 +678,7 @@ fn record_app_sequence(device: &mut Device, incoming: &AppSequence) {
 
 async fn perform_device_removal(
     repository: &DeviceRepository,
-    scanner: &dyn ScannerBackend,
+    scanner: &dyn WsdDeviceClient,
     device: Device,
 ) {
     for sub in device.subscriptions.values() {
@@ -690,7 +690,7 @@ async fn perform_device_removal(
 }
 
 async fn try_unsubscribe(
-    scanner: &dyn ScannerBackend,
+    scanner: &dyn WsdDeviceClient,
     device_id: &str,
     subscription: &Subscription,
 ) {

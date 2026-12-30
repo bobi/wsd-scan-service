@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
 use crate::host::repository::DeviceRepository;
-use crate::models::{Device, ScannerBackend, Subscription, SubscriptionEventType};
+use crate::models::{Device, Subscription, SubscriptionEventType, WsdDeviceClient};
 use crate::soap::SoapFaultError;
 use crate::wsd::eventing;
 
@@ -23,7 +23,7 @@ enum RenewOutcome {
 pub struct SubscriptionRenewService {
     config: AppConfig,
     repository: Arc<DeviceRepository>,
-    scanner: Arc<dyn ScannerBackend>,
+    scanner: Arc<dyn WsdDeviceClient>,
     failure_starts: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
@@ -31,7 +31,7 @@ impl SubscriptionRenewService {
     pub fn new(
         config: AppConfig,
         repository: Arc<DeviceRepository>,
-        scanner: Arc<dyn ScannerBackend>,
+        scanner: Arc<dyn WsdDeviceClient>,
     ) -> Self {
         Self {
             config,

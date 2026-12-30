@@ -20,7 +20,8 @@ use wsd_scan_service::host::scan_job_manager::ScanJobManager;
 use wsd_scan_service::host::subscription_renew::SubscriptionRenewService;
 use wsd_scan_service::mfnp::run_mfnp;
 use wsd_scan_service::models::{
-    DeviceHandler, DirectScanJobStarter, ScanJobStarter, ScannerBackend, SubscriptionEndHandler,
+    DeviceHandler, DirectScanJobStarter, ScanExecutor, ScanJobStarter, SubscriptionEndHandler,
+    WsdDeviceClient,
 };
 use wsd_scan_service::scanner::callback::build_callback_router;
 use wsd_scan_service::scanner::converter::ImageConverterService;
@@ -71,19 +72,21 @@ async fn main() -> Result<()> {
     let soap_client = SoapHttpClient::new()?;
     let sane_scanner = Arc::new(SaneScanner::new(config.sane.clone()));
     let converter = ImageConverterService::from_current_dir();
-    let scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+    let ws_scanner = Arc::new(WsScanner::new(
         soap_client,
         Arc::clone(&sane_scanner),
         converter.clone(),
         config.clone(),
     ));
+    let wsd_client: Arc<dyn WsdDeviceClient> = ws_scanner.clone();
+    let scan_executor: Arc<dyn ScanExecutor> = ws_scanner;
 
     // Shared job queue & SANE expiration loop
     let repository = Arc::new(DeviceRepository::new());
     let (scan_job_manager, scan_job_rx) = ScanJobManager::new(
         config.clone(),
         Arc::clone(&repository),
-        Arc::clone(&scanner),
+        Arc::clone(&scan_executor),
         cancel.clone(),
     );
 
@@ -101,12 +104,12 @@ async fn main() -> Result<()> {
             config.clone(),
             Arc::clone(&repository),
             Arc::clone(&removal_tracker),
-            Arc::clone(&scanner),
+            Arc::clone(&wsd_client),
         ));
         let renew_service = Arc::new(SubscriptionRenewService::new(
             config.clone(),
             Arc::clone(&repository),
-            Arc::clone(&scanner),
+            Arc::clone(&wsd_client),
         ));
 
         wsd_tasks.push(tokio::spawn(
@@ -162,7 +165,7 @@ async fn main() -> Result<()> {
 
     // Optional Canon MFNP UDP push-scan stack
     let mfnp_task = if let Some(mfnp_cfg) = config.mfnp.clone().filter(|m| m.enabled) {
-        let sane_backend: Arc<dyn ScannerBackend> = Arc::new(SaneScannerBackend::new(
+        let sane_backend: Arc<dyn ScanExecutor> = Arc::new(SaneScannerBackend::new(
             Arc::clone(&sane_scanner),
             converter,
             config.sane.clone(),

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::anyhow;
 use chrono::Local;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -11,16 +11,15 @@ use crate::config::AppConfig;
 use crate::host::file_utils::move_to_unique_file;
 use crate::host::repository::DeviceRepository;
 use crate::models::{
-    DirectScanJobStarter, ScanJob, ScanJobStarter, ScanTicket, ScannerBackend,
-    SubscriptionEventType, format_to_extension, is_adf_source, snap_resolution,
+    DirectScanJobStarter, RetrieveImageError, RetrievedImage, ScanExecutor, ScanJob,
+    ScanJobStarter, ScanTicket, SubscriptionEventType, format_to_extension, is_adf_source,
+    snap_resolution,
 };
-use crate::soap::SoapFaultError;
-use crate::wsd::scan;
 
 pub struct QueuedScanJob {
     scan_service_address: String,
     scan_job: ScanJob,
-    backend: Arc<dyn ScannerBackend>,
+    backend: Arc<dyn ScanExecutor>,
     completion_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -31,13 +30,13 @@ struct PostProcessItem {
     converter_name: Option<String>,
     default_ext: String,
     timestamp: String,
-    backend: Arc<dyn ScannerBackend>,
+    backend: Arc<dyn ScanExecutor>,
 }
 
 pub struct ScanJobManager {
     config: AppConfig,
     repository: Arc<DeviceRepository>,
-    scanner: Arc<dyn ScannerBackend>,
+    scanner: Arc<dyn ScanExecutor>,
     tx: mpsc::Sender<QueuedScanJob>,
     cancel: CancellationToken,
 }
@@ -46,7 +45,7 @@ impl ScanJobManager {
     pub fn new(
         config: AppConfig,
         repository: Arc<DeviceRepository>,
-        scanner: Arc<dyn ScannerBackend>,
+        scanner: Arc<dyn ScanExecutor>,
         cancel: CancellationToken,
     ) -> (Arc<Self>, mpsc::Receiver<QueuedScanJob>) {
         let (tx, rx) = mpsc::channel(64);
@@ -96,7 +95,7 @@ impl ScanJobManager {
             Ok(count) => info!(job_id, count, "Successfully retrieved images for job"),
             Err(err) => {
                 error!(job_id, error = %err, "Failed to retrieve image for job");
-                if should_cancel_on_error(&err)
+                if err.should_cancel_job()
                     && let Err(cancel_err) = queued
                         .backend
                         .cancel_scan_job(&queued.scan_service_address, &queued.scan_job)
@@ -116,30 +115,29 @@ impl ScanJobManager {
         &self,
         queued: &QueuedScanJob,
         post_tx: &mpsc::Sender<PostProcessItem>,
-    ) -> Result<u32> {
+    ) -> std::result::Result<u32, RetrieveImageError> {
         let target_count = queued.scan_job.images_to_transfer;
         let mut retrieved: u32 = 0;
 
         while target_count == 0 || retrieved < target_count {
             if self.cancel.is_cancelled() {
-                bail!("Service shutting down");
+                return Err(RetrieveImageError::Other(anyhow!("Service shutting down")));
             }
 
             let image_path = match queued
                 .backend
                 .retrieve_image(&queued.scan_service_address, &queued.scan_job)
-                .await
+                .await?
             {
-                Ok(path) => path,
-                Err(err) if is_no_images_available(&err) => {
+                RetrievedImage::File(path) => path,
+                RetrievedImage::NoMoreImages => {
                     debug!(
                         job_id = queued.scan_job.job_id,
                         retrieved,
-                        "Scanner reported ClientErrorNoImagesAvailable; finished retrieving images"
+                        "Scanner reported no more images available; finished retrieving images"
                     );
                     break;
                 }
-                Err(err) => return Err(err),
             };
 
             let is_empty = tokio::fs::metadata(&image_path)
@@ -148,7 +146,9 @@ impl ScanJobManager {
                 .unwrap_or(true);
             if is_empty {
                 let _ = tokio::fs::remove_file(&image_path).await;
-                bail!("Scanner returned no image data after {retrieved} transferred image(s)");
+                return Err(RetrieveImageError::Other(anyhow!(
+                    "Scanner returned no image data after {retrieved} transferred image(s)"
+                )));
             }
 
             retrieved += 1;
@@ -171,7 +171,9 @@ impl ScanJobManager {
 
             if let Err(send_err) = post_tx.send(item).await {
                 let _ = tokio::fs::remove_file(&send_err.0.raw_path).await;
-                bail!("Image post-processor channel closed");
+                return Err(RetrieveImageError::Other(anyhow!(
+                    "Image post-processor channel closed"
+                )));
             }
         }
 
@@ -259,29 +261,6 @@ async fn run_post_processor(
     debug!("Image post-processor loop completed");
 }
 
-fn is_no_images_available(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<SoapFaultError>()
-        .is_some_and(|fault| fault.has_subcode(scan::NS, scan::fault::CLIENT_ERROR_NO_IMAGES_AVAILABLE))
-}
-
-fn should_cancel_on_error(err: &anyhow::Error) -> bool {
-    let Some(fault) = err.downcast_ref::<SoapFaultError>() else {
-        return true;
-    };
-
-    !matches!(
-        fault.subcode_local(),
-        Some(
-            scan::fault::CLIENT_ERROR_NO_IMAGES_AVAILABLE
-                | scan::fault::CLIENT_ERROR_JOB_CANCELLED
-                | scan::fault::CLIENT_ERROR_JOB_CANCELED
-                | scan::fault::CLIENT_ERROR_JOB_ID_NOT_FOUND
-                | scan::fault::SERVER_ERROR_JOB_CANCELED
-                | scan::fault::SERVER_ERROR_JOB_CANCELLED
-        )
-    )
-}
-
 impl ScanJobStarter for ScanJobManager {
     fn start_new_job(
         &self,
@@ -335,11 +314,7 @@ impl ScanJobStarter for ScanJobManager {
                 ticket.resolution = snap_resolution(ticket.resolution, supported);
             }
         }
-        if ticket
-            .input_source
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("ADF") || s.eq_ignore_ascii_case("ADFDuplex"))
-        {
+        if is_adf_source(ticket.input_source.as_deref()) {
             ticket.images_to_transfer = 0;
         }
 
@@ -381,7 +356,7 @@ impl DirectScanJobStarter for ScanJobManager {
         device_id: String,
         device_address: String,
         mut ticket: ScanTicket,
-        backend: Arc<dyn ScannerBackend>,
+        backend: Arc<dyn ScanExecutor>,
     ) -> oneshot::Receiver<()> {
         if is_adf_source(ticket.input_source.as_deref()) {
             ticket.images_to_transfer = 0;
@@ -430,7 +405,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::host::test_support::{FakeScanner, sample_config, sample_device};
+    use crate::host::test_support::{FakeRetrieveFault, FakeScanner, sample_config, sample_device};
     use crate::models::{ScanTicket, Subscription};
 
     #[tokio::test]
@@ -516,10 +491,7 @@ mod tests {
         let repo = Arc::new(DeviceRepository::new());
         let fake = Arc::new(FakeScanner::new());
         fake.images_per_job.store(0, Ordering::Relaxed);
-        *fake.fault_after_images.lock().unwrap() = Some((
-            2,
-            scan::fault::CLIENT_ERROR_NO_IMAGES_AVAILABLE.to_string(),
-        ));
+        *fake.fault_after_images.lock().unwrap() = Some((2, FakeRetrieveFault::NoMoreImages));
 
         let mut dev = sample_device("dev-1", "http://192.168.1.50:80/mex");
         let mut tokens = HashMap::new();
@@ -566,10 +538,7 @@ mod tests {
 
         // ClientErrorJobCancelled must NOT trigger CancelJob
         fake.retrieve_counter.store(0, Ordering::Relaxed);
-        *fake.fault_after_images.lock().unwrap() = Some((
-            0,
-            scan::fault::CLIENT_ERROR_JOB_CANCELLED.to_string(),
-        ));
+        *fake.fault_after_images.lock().unwrap() = Some((0, FakeRetrieveFault::JobAlreadyClosed));
         manager.start_new_job(
             Some("192.168.1.50".to_string()),
             Some("client-sub-1".to_string()),

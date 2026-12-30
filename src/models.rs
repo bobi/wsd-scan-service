@@ -198,8 +198,33 @@ pub struct Device {
     pub scan_destinations: Vec<ScanDestination>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetrievedImage {
+    /// Path to a temporary file containing the retrieved image; caller owns and must delete it.
+    File(PathBuf),
+    /// Scanner indicated that no more images are available for the job (e.g. ADF empty).
+    NoMoreImages,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RetrieveImageError {
+    /// The scan job was already cancelled or closed on the scanner; callers should not send CancelJob.
+    #[error("Scan job is no longer active: {0}")]
+    JobAlreadyClosed(anyhow::Error),
+    /// Any other transport, protocol, or backend error.
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+impl RetrieveImageError {
+    pub fn should_cancel_job(&self) -> bool {
+        !matches!(self, Self::JobAlreadyClosed(_))
+    }
+}
+
+/// WSD device management protocol operations (WS-Transfer metadata, WSD Scan config, WS-Eventing).
 #[async_trait]
-pub trait ScannerBackend: Send + Sync {
+pub trait WsdDeviceClient: Send + Sync {
     async fn subscribe(
         &self,
         scan_service_address: &str,
@@ -224,7 +249,11 @@ pub trait ScannerBackend: Send + Sync {
     ) -> Result<Option<ScannerConfiguration>> {
         Ok(None)
     }
+}
 
+/// Scan job execution and image retrieval/post-processing backend (WSD Scan or SANE).
+#[async_trait]
+pub trait ScanExecutor: Send + Sync {
     async fn create_scan_job(
         &self,
         scan_service_address: &str,
@@ -235,8 +264,12 @@ pub trait ScannerBackend: Send + Sync {
 
     async fn cancel_scan_job(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<()>;
 
-    /// Returns path to a temp file containing the raw image; caller owns and must delete it.
-    async fn retrieve_image(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<PathBuf>;
+    /// Retrieves the next page into a temp file, or reports [`RetrievedImage::NoMoreImages`].
+    async fn retrieve_image(
+        &self,
+        scan_service_address: &str,
+        scan_job: &ScanJob,
+    ) -> std::result::Result<RetrievedImage, RetrieveImageError>;
 
     /// Runs optional post-processing/conversion on a retrieved raw image file.
     /// Takes ownership of `input_path` and returns the resulting file path.
@@ -282,7 +315,7 @@ pub trait DirectScanJobStarter: Send + Sync {
         device_id: String,
         device_address: String,
         ticket: ScanTicket,
-        backend: std::sync::Arc<dyn ScannerBackend>,
+        backend: std::sync::Arc<dyn ScanExecutor>,
     ) -> tokio::sync::oneshot::Receiver<()>;
 }
 

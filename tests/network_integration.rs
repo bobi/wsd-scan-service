@@ -29,8 +29,8 @@ use wsd_scan_service::mfnp::{
     MFNP_SUBCMD_UNREGISTER, MFNP_TYPE_RESP, encode_header, run_mfnp,
 };
 use wsd_scan_service::models::{
-    AppSequence, DeviceHandler, DirectScanJobStarter, ScanDestination, ScanJobStarter, ScanTicket,
-    ScannerBackend, SubscriptionEndHandler, SubscriptionEventType,
+    AppSequence, DeviceHandler, DirectScanJobStarter, RetrievedImage, ScanDestination,
+    ScanExecutor, ScanJobStarter, ScanTicket, SubscriptionEndHandler, SubscriptionEventType,
 };
 use wsd_scan_service::scanner::callback::build_callback_router;
 use wsd_scan_service::scanner::converter::ImageConverterService;
@@ -391,7 +391,10 @@ async fn ws_transfer_eventing_and_scan_clients_http_roundtrip() {
     );
 
     // RetrieveImage via MTOM
-    let img_path = scan_client.retrieve_image(&url, &job).await.unwrap();
+    let RetrievedImage::File(img_path) = scan_client.retrieve_image(&url, &job).await.unwrap()
+    else {
+        panic!("expected image file");
+    };
     let disk_bytes = std::fs::read(&img_path).unwrap();
     let _ = std::fs::remove_file(&img_path);
     assert_eq!(disk_bytes, jpeg_payload);
@@ -783,8 +786,7 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
     let soap = SoapHttpClient::new().unwrap();
     let sane = Arc::new(SaneScanner::new(None));
     let converter = ImageConverterService::from_current_dir();
-    let scanner: Arc<dyn ScannerBackend> =
-        Arc::new(WsScanner::new(soap, sane, converter, cfg.clone()));
+    let scanner = Arc::new(WsScanner::new(soap, sane, converter, cfg.clone()));
 
     let repo = Arc::new(DeviceRepository::new());
     let removal_tracker = Arc::new(DeviceRemovalTracker::new(Duration::from_millis(100)));
@@ -792,12 +794,12 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
         cfg.clone(),
         Arc::clone(&repo),
         Arc::clone(&removal_tracker),
-        Arc::clone(&scanner),
+        scanner.clone(),
     ));
     let (scan_job_manager, scan_job_rx) = ScanJobManager::new(
         cfg.clone(),
         Arc::clone(&repo),
-        Arc::clone(&scanner),
+        scanner.clone(),
         cancel.clone(),
     );
 
@@ -1029,7 +1031,7 @@ async fn callback_http_server_enforces_soap12_faults_and_handles_subscription_en
 
     let cancel = CancellationToken::new();
     let soap = SoapHttpClient::new().unwrap();
-    let scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+    let scanner = Arc::new(WsScanner::new(
         soap,
         Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
@@ -1041,12 +1043,12 @@ async fn callback_http_server_enforces_soap12_faults_and_handles_subscription_en
         cfg.clone(),
         Arc::clone(&repo),
         Arc::clone(&removal_tracker),
-        Arc::clone(&scanner),
+        scanner.clone(),
     ));
     let (scan_job_manager, _rx) = ScanJobManager::new(
         cfg.clone(),
         Arc::clone(&repo),
-        Arc::clone(&scanner),
+        scanner.clone(),
         cancel.clone(),
     );
 
@@ -1420,7 +1422,7 @@ async fn subscription_renew_http_preserves_epr_recovers_on_unable_to_renew_and_h
     );
 
     let soap = SoapHttpClient::new().unwrap();
-    let scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+    let scanner = Arc::new(WsScanner::new(
         soap,
         Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
@@ -1432,12 +1434,12 @@ async fn subscription_renew_http_preserves_epr_recovers_on_unable_to_renew_and_h
         cfg.clone(),
         Arc::clone(&repo),
         Arc::clone(&tracker),
-        Arc::clone(&scanner),
+        scanner.clone(),
     ));
     let renew_service = Arc::new(SubscriptionRenewService::new(
         cfg,
         Arc::clone(&repo),
-        Arc::clone(&scanner),
+        scanner.clone(),
     ));
 
     device_manager
@@ -1641,7 +1643,7 @@ async fn multi_xaddr_fallback_png_format_negotiation_and_get_elements_fault_tole
 
     let cancel = CancellationToken::new();
     let soap = SoapHttpClient::new().unwrap();
-    let scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+    let scanner = Arc::new(WsScanner::new(
         soap,
         Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
@@ -1653,12 +1655,12 @@ async fn multi_xaddr_fallback_png_format_negotiation_and_get_elements_fault_tole
         cfg.clone(),
         Arc::clone(&repo),
         Arc::clone(&tracker),
-        Arc::clone(&scanner),
+        scanner.clone(),
     ));
     let (scan_job_manager, scan_job_rx) = ScanJobManager::new(
         cfg,
         Arc::clone(&repo),
-        Arc::clone(&scanner),
+        scanner.clone(),
         cancel.clone(),
     );
     let job_task = tokio::spawn(Arc::clone(&scan_job_manager).run_processor(scan_job_rx));
@@ -1901,7 +1903,7 @@ async fn background_converter_pipelines_pages_and_drains_on_graceful_shutdown() 
 
     let cancel = CancellationToken::new();
     let soap = SoapHttpClient::new().unwrap();
-    let scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+    let scanner = Arc::new(WsScanner::new(
         soap,
         Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
@@ -1913,12 +1915,12 @@ async fn background_converter_pipelines_pages_and_drains_on_graceful_shutdown() 
         cfg.clone(),
         Arc::clone(&repo),
         Arc::clone(&tracker),
-        Arc::clone(&scanner),
+        scanner.clone(),
     ));
     let (scan_job_manager, scan_job_rx) = ScanJobManager::new(
         cfg,
         Arc::clone(&repo),
-        Arc::clone(&scanner),
+        scanner.clone(),
         cancel.clone(),
     );
     let job_task = tokio::spawn(Arc::clone(&scan_job_manager).run_processor(scan_job_rx));
@@ -2095,7 +2097,7 @@ async fn ipv6_loopback_end_to_end_callback_and_repository_matching() {
 
     let cancel = CancellationToken::new();
     let soap = SoapHttpClient::new().unwrap();
-    let scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+    let scanner = Arc::new(WsScanner::new(
         soap,
         Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
@@ -2107,12 +2109,12 @@ async fn ipv6_loopback_end_to_end_callback_and_repository_matching() {
         cfg.clone(),
         Arc::clone(&repo),
         Arc::clone(&tracker),
-        Arc::clone(&scanner),
+        scanner.clone(),
     ));
     let (scan_job_manager, scan_job_rx) = ScanJobManager::new(
         cfg.clone(),
         Arc::clone(&repo),
-        Arc::clone(&scanner),
+        scanner.clone(),
         cancel.clone(),
     );
     let job_task = tokio::spawn(Arc::clone(&scan_job_manager).run_processor(scan_job_rx));
@@ -2378,13 +2380,13 @@ async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
     let cancel = CancellationToken::new();
     let sane_scanner = Arc::new(SaneScanner::new(Some(sane_cfg.clone())));
     let converter = ImageConverterService::from_current_dir();
-    let wsd_scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+    let wsd_scanner: Arc<dyn ScanExecutor> = Arc::new(WsScanner::new(
         SoapHttpClient::new().unwrap(),
         Arc::clone(&sane_scanner),
         converter.clone(),
         app_cfg.clone(),
     ));
-    let sane_backend: Arc<dyn ScannerBackend> = Arc::new(SaneScannerBackend::new(
+    let sane_backend: Arc<dyn ScanExecutor> = Arc::new(SaneScannerBackend::new(
         Arc::clone(&sane_scanner),
         converter,
         Some(sane_cfg),
