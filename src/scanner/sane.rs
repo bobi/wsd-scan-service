@@ -11,6 +11,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::config::{DEFAULT_TIMEOUT_SECS, SaneConfig};
+use crate::host::file_utils::{TempDirGuard, TempFileGuard};
 use crate::models::{RetrieveImageError, RetrievedImage, ScanJob, ScanTicket, is_adf_source};
 use crate::scanner::process::{ProcessError, replace_named_parameters, run_process};
 
@@ -90,14 +91,33 @@ impl SaneScanner {
     }
 
     pub fn cancel_scan_job(&self, scan_job: &ScanJob) {
-        let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
-        guard.remove(&scan_job.job_token);
+        let removed = {
+            let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
+            guard.remove(&scan_job.job_token)
+        };
+        drop(removed);
     }
 
     pub fn sweep_expired(&self) {
+        let expired = self.take_expired_files();
+        for path in expired {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn take_expired_files(&self) -> Vec<PathBuf> {
         let now = Instant::now();
+        let mut files = Vec::new();
         let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
-        guard.retain(|_, job| job.expires_at > now);
+        guard.retain(|_, job| {
+            if job.expires_at > now {
+                true
+            } else {
+                files.extend(job.pending_files.drain(..));
+                false
+            }
+        });
+        files
     }
 
     pub async fn run_expiration_loop(self: std::sync::Arc<Self>, cancel: CancellationToken) {
@@ -105,7 +125,9 @@ impl SaneScanner {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                    self.sweep_expired();
+                    for path in self.take_expired_files() {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
                 }
             }
         }
@@ -181,19 +203,26 @@ impl SaneScanner {
                     return Ok(RetrievedImage::NoMoreImages);
                 };
 
-                let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
-                if let Some(job) = guard.get_mut(&scan_job.job_token) {
-                    job.scanned = true;
-                    job.pending_files = files;
-                    Ok(RetrievedImage::File(first))
-                } else {
-                    let _ = std::fs::remove_file(&first);
-                    for p in files {
-                        let _ = std::fs::remove_file(p);
+                let cancelled_files = {
+                    let mut guard = self.jobs.lock().expect("sane jobs lock poisoned");
+                    if let Some(job) = guard.get_mut(&scan_job.job_token) {
+                        job.scanned = true;
+                        job.pending_files = files;
+                        None
+                    } else {
+                        Some(files)
+                    }
+                };
+                if let Some(orphans) = cancelled_files {
+                    let _ = tokio::fs::remove_file(&first).await;
+                    for p in orphans {
+                        let _ = tokio::fs::remove_file(p).await;
                     }
                     Err(RetrieveImageError::JobAlreadyClosed(anyhow!(
                         "Scan job was cancelled"
                     )))
+                } else {
+                    Ok(RetrievedImage::File(first))
                 }
             }
         }
@@ -248,11 +277,11 @@ async fn run_single_scan(
     ticket: &ScanTicket,
 ) -> Result<PathBuf> {
     let temp_dir = std::env::temp_dir();
-    let output_path = temp_dir.join(format!("scan-sane-image-{}", Uuid::new_v4()));
+    let output_guard = TempFileGuard::new(temp_dir.join(format!("scan-sane-image-{}", Uuid::new_v4())));
 
     let mut args = build_common_args(sane_cfg, scan_service_address, ticket);
     args.push("--output-file".to_string());
-    args.push(output_path.to_string_lossy().into_owned());
+    args.push(output_guard.path().to_string_lossy().into_owned());
     args.extend(sane_cfg.args.iter().cloned());
 
     let program = sane_cfg.command.as_deref().unwrap_or("scanimage");
@@ -262,12 +291,8 @@ async fn run_single_scan(
         DEFAULT_TIMEOUT_SECS
     });
 
-    if let Err(err) = run_process(program, &args, &temp_dir, "Sane", timeout).await {
-        let _ = std::fs::remove_file(&output_path);
-        return Err(err.into());
-    }
-
-    Ok(output_path)
+    run_process(program, &args, &temp_dir, "Sane", timeout).await?;
+    Ok(output_guard.into_path())
 }
 
 async fn run_batch_scan(
@@ -277,8 +302,10 @@ async fn run_batch_scan(
 ) -> Result<VecDeque<PathBuf>> {
     let temp_dir = std::env::temp_dir();
     let batch_dir = temp_dir.join(format!("scan-sane-batch-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&batch_dir)
+    tokio::fs::create_dir_all(&batch_dir)
+        .await
         .with_context(|| format!("Failed to create SANE batch dir {}", batch_dir.display()))?;
+    let mut batch_guard = TempDirGuard::new(batch_dir.clone());
 
     let pattern = batch_dir.join("page-%04d");
     let mut args = build_common_args(sane_cfg, scan_service_address, ticket);
@@ -304,58 +331,55 @@ async fn run_batch_scan(
             debug!("SANE batch scan ended with SANE_STATUS_NO_DOCS (exit code 7)");
         }
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&batch_dir);
+            let _ = tokio::fs::remove_dir_all(&batch_dir).await;
+            batch_guard.disarm();
             return Err(err.into());
         }
     }
 
     // Move pages out of batch_dir into standalone temp files so batch_dir can be removed immediately
     // even while background conversion is still running.
-    let files = collect_and_detach_batch_files(&batch_dir, &temp_dir);
-    let _ = std::fs::remove_dir_all(&batch_dir);
+    let files = collect_and_detach_batch_files(&batch_dir, &temp_dir).await;
+    let _ = tokio::fs::remove_dir_all(&batch_dir).await;
+    batch_guard.disarm();
     let files = files?;
     debug!(count = files.len(), "Collected SANE batch pages");
     Ok(files)
 }
 
-fn collect_and_detach_batch_files(batch_dir: &Path, temp_dir: &Path) -> Result<VecDeque<PathBuf>> {
+async fn collect_and_detach_batch_files(
+    batch_dir: &Path,
+    temp_dir: &Path,
+) -> Result<VecDeque<PathBuf>> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(batch_dir)
-        .with_context(|| format!("Failed to read SANE batch dir {}", batch_dir.display()))?
-    {
-        let Ok(entry) = entry else {
+    let mut dir = tokio::fs::read_dir(batch_dir)
+        .await
+        .with_context(|| format!("Failed to read SANE batch dir {}", batch_dir.display()))?;
+    while let Some(entry) = dir.next_entry().await.unwrap_or(None) {
+        let path = entry.path();
+        let Ok(meta) = tokio::fs::metadata(&path).await else {
             continue;
         };
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if len > 0 {
+        if meta.is_file() && meta.len() > 0 {
             entries.push(path);
         }
     }
     entries.sort();
 
-    let mut detached = VecDeque::with_capacity(entries.len());
+    let mut guards: Vec<TempFileGuard> = Vec::with_capacity(entries.len());
     for src in entries {
         let dst = temp_dir.join(format!("scan-sane-image-{}", Uuid::new_v4()));
-        if let Err(err) = std::fs::rename(&src, &dst) {
-            for p in detached {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err).with_context(|| {
-                format!(
-                    "Failed to detach SANE batch page {} to {}",
-                    src.display(),
-                    dst.display()
-                )
-            });
-        }
-        detached.push_back(dst);
+        tokio::fs::rename(&src, &dst).await.with_context(|| {
+            format!(
+                "Failed to detach SANE batch page {} to {}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        guards.push(TempFileGuard::new(dst));
     }
 
-    Ok(detached)
+    Ok(guards.into_iter().map(TempFileGuard::into_path).collect())
 }
 
 pub(crate) fn extract_device_address(address: &str) -> String {

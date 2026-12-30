@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::AppConfig;
-use crate::host::file_utils::move_to_unique_file;
+use crate::host::file_utils::{TempFileGuard, move_to_unique_file};
 use crate::host::repository::DeviceRepository;
 use crate::models::{
     DirectScanJobStarter, RetrieveImageError, RetrievedImage, ScanExecutor, ScanJob,
@@ -140,12 +140,12 @@ impl ScanJobManager {
                 }
             };
 
-            let is_empty = tokio::fs::metadata(&image_path)
+            let image_guard = TempFileGuard::new(image_path);
+            let is_empty = tokio::fs::metadata(image_guard.path())
                 .await
                 .map(|m| m.len() == 0)
                 .unwrap_or(true);
             if is_empty {
-                let _ = tokio::fs::remove_file(&image_path).await;
                 return Err(RetrieveImageError::Other(anyhow!(
                     "Scanner returned no image data after {retrieved} transferred image(s)"
                 )));
@@ -162,7 +162,7 @@ impl ScanJobManager {
             let item = PostProcessItem {
                 job_id: queued.scan_job.job_id,
                 page_num: retrieved,
-                raw_path: image_path,
+                raw_path: image_guard.into_path(),
                 converter_name: queued.scan_job.image_converter.clone(),
                 default_ext,
                 timestamp: Local::now().format("%Y-%m-%d_%H%M%S").to_string(),
@@ -206,12 +206,12 @@ async fn run_post_processor(
             }
         };
 
-        let is_empty = tokio::fs::metadata(&converted_path)
+        let converted_guard = TempFileGuard::new(converted_path);
+        let is_empty = tokio::fs::metadata(converted_guard.path())
             .await
             .map(|m| m.len() == 0)
             .unwrap_or(true);
         if is_empty {
-            let _ = tokio::fs::remove_file(&converted_path).await;
             error!(
                 job_id = item.job_id,
                 page = item.page_num,
@@ -220,17 +220,19 @@ async fn run_post_processor(
             continue;
         }
 
-        let ext = converted_path
+        let ext = converted_guard
+            .path()
             .extension()
             .and_then(|e| e.to_str())
             .filter(|e| !e.is_empty())
             .unwrap_or(item.default_ext.as_str());
         let target = output_dir.join(format!("{}.{ext}", item.timestamp));
-        let src = converted_path.clone();
+        let src = converted_guard.path().to_path_buf();
 
         let move_res = tokio::task::spawn_blocking(move || move_to_unique_file(&src, &target)).await;
         match move_res {
             Ok(Ok(saved_path)) => {
+                let _ = converted_guard.into_path();
                 info!(
                     job_id = item.job_id,
                     page = item.page_num,
@@ -239,7 +241,6 @@ async fn run_post_processor(
                 );
             }
             Ok(Err(err)) => {
-                let _ = tokio::fs::remove_file(&converted_path).await;
                 error!(
                     job_id = item.job_id,
                     page = item.page_num,
@@ -248,7 +249,6 @@ async fn run_post_processor(
                 );
             }
             Err(join_err) => {
-                let _ = tokio::fs::remove_file(&converted_path).await;
                 error!(
                     job_id = item.job_id,
                     page = item.page_num,

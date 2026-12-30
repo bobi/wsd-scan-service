@@ -7,6 +7,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::config::ConverterConfig;
+use crate::host::file_utils::TempFileGuard;
 use crate::scanner::process::{replace_named_parameters, run_process};
 
 pub const DEFAULT_IMAGE_CONVERTER: &str = "default";
@@ -48,6 +49,7 @@ impl ImageConverterService {
         converters: Option<&HashMap<String, ConverterConfig>>,
         timeout: Duration,
     ) -> Result<PathBuf> {
+        let input_guard = TempFileGuard::new(input_path);
         let converter = resolve_converter(name, converters);
         let suffix = converter
             .and_then(|c| c.ext.as_deref())
@@ -60,22 +62,27 @@ impl ImageConverterService {
             .filter(|p| !p.is_empty())
         else {
             if suffix.is_empty() {
-                return Ok(input_path);
+                return Ok(input_guard.into_path());
             }
-            let target = PathBuf::from(format!("{}{}", input_path.display(), suffix));
-            if let Err(err) = tokio::fs::rename(&input_path, &target).await {
-                let _ = tokio::fs::remove_file(&input_path).await;
-                return Err(err).context("Failed to rename image with converter extension");
-            }
+            let target = PathBuf::from(format!("{}{}", input_guard.path().display(), suffix));
+            tokio::fs::rename(input_guard.path(), &target)
+                .await
+                .context("Failed to rename image with converter extension")?;
+            let _ = input_guard.into_path();
             return Ok(target);
         };
 
         let temp_dir = std::env::temp_dir();
-        let output_path = temp_dir.join(format!("scan-transform-image-output-{}{}", Uuid::new_v4(), suffix));
+        let output_guard = TempFileGuard::new(
+            temp_dir.join(format!("scan-transform-image-output-{}{}", Uuid::new_v4(), suffix)),
+        );
 
         let mut params = HashMap::new();
-        params.insert("InputPath", input_path.to_string_lossy().into_owned());
-        params.insert("OutputPath", output_path.to_string_lossy().into_owned());
+        params.insert("InputPath", input_guard.path().to_string_lossy().into_owned());
+        params.insert(
+            "OutputPath",
+            output_guard.path().to_string_lossy().into_owned(),
+        );
         params.insert("BaseDir", self.base_dir.clone());
 
         let args: Vec<String> = converter
@@ -88,15 +95,11 @@ impl ImageConverterService {
             .unwrap_or_default();
 
         let result = run_process(program, &args, &temp_dir, "ImageConverter", timeout).await;
-        let _ = tokio::fs::remove_file(&input_path).await;
+        let _ = tokio::fs::remove_file(input_guard.path()).await;
+        let _ = input_guard.into_path();
 
-        match result {
-            Ok(()) => Ok(output_path),
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&output_path).await;
-                Err(err.into())
-            }
-        }
+        result?;
+        Ok(output_guard.into_path())
     }
 }
 
