@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use chrono::Local;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -11,15 +11,17 @@ use crate::config::AppConfig;
 use crate::host::file_utils::move_to_unique_file;
 use crate::host::repository::DeviceRepository;
 use crate::models::{
-    Device, ScanJob, ScanJobStarter, ScannerBackend, SubscriptionEventType, format_to_extension,
-    snap_resolution,
+    DirectScanJobStarter, ScanJob, ScanJobStarter, ScanTicket, ScannerBackend,
+    SubscriptionEventType, format_to_extension, is_adf_source, snap_resolution,
 };
 use crate::soap::SoapFaultError;
 use crate::wsd::scan;
 
 pub struct QueuedScanJob {
-    device: Device,
+    scan_service_address: String,
     scan_job: ScanJob,
+    backend: Arc<dyn ScannerBackend>,
+    completion_tx: Option<oneshot::Sender<()>>,
 }
 
 struct PostProcessItem {
@@ -29,6 +31,7 @@ struct PostProcessItem {
     converter_name: Option<String>,
     default_ext: String,
     timestamp: String,
+    backend: Arc<dyn ScannerBackend>,
 }
 
 pub struct ScanJobManager {
@@ -62,7 +65,6 @@ impl ScanJobManager {
         let (post_tx, post_rx) = mpsc::channel::<PostProcessItem>(128);
         let post_worker = tokio::spawn(run_post_processor(
             post_rx,
-            Arc::clone(&self.scanner),
             PathBuf::from(&self.config.output_dir),
         ));
 
@@ -86,7 +88,7 @@ impl ScanJobManager {
         debug!("Scan job processor loop completed");
     }
 
-    async fn process_job(&self, queued: QueuedScanJob, post_tx: &mpsc::Sender<PostProcessItem>) {
+    async fn process_job(&self, mut queued: QueuedScanJob, post_tx: &mpsc::Sender<PostProcessItem>) {
         let job_id = queued.scan_job.job_id;
         info!(job_id, "Processing scan job");
 
@@ -95,14 +97,18 @@ impl ScanJobManager {
             Err(err) => {
                 error!(job_id, error = %err, "Failed to retrieve image for job");
                 if should_cancel_on_error(&err)
-                    && let Err(cancel_err) = self
-                        .scanner
-                        .cancel_scan_job(&queued.device.scan_service_address, &queued.scan_job)
+                    && let Err(cancel_err) = queued
+                        .backend
+                        .cancel_scan_job(&queued.scan_service_address, &queued.scan_job)
                         .await
                 {
                     warn!(job_id, error = %cancel_err, "Failed to cancel job");
                 }
             }
+        }
+
+        if let Some(done_tx) = queued.completion_tx.take() {
+            let _ = done_tx.send(());
         }
     }
 
@@ -119,9 +125,9 @@ impl ScanJobManager {
                 bail!("Service shutting down");
             }
 
-            let image_path = match self
-                .scanner
-                .retrieve_image(&queued.device.scan_service_address, &queued.scan_job)
+            let image_path = match queued
+                .backend
+                .retrieve_image(&queued.scan_service_address, &queued.scan_job)
                 .await
             {
                 Ok(path) => path,
@@ -160,6 +166,7 @@ impl ScanJobManager {
                 converter_name: queued.scan_job.image_converter.clone(),
                 default_ext,
                 timestamp: Local::now().format("%Y-%m-%d_%H%M%S").to_string(),
+                backend: Arc::clone(&queued.backend),
             };
 
             if let Err(send_err) = post_tx.send(item).await {
@@ -174,13 +181,13 @@ impl ScanJobManager {
 
 async fn run_post_processor(
     mut rx: mpsc::Receiver<PostProcessItem>,
-    scanner: Arc<dyn ScannerBackend>,
     output_dir: PathBuf,
 ) {
     debug!("Starting image post-processor loop");
     while let Some(item) = rx.recv().await {
         let raw_backup = item.raw_path.clone();
-        let converted_path = match scanner
+        let converted_path = match item
+            .backend
             .convert_image(item.raw_path, item.converter_name.as_deref())
             .await
         {
@@ -348,7 +355,13 @@ impl ScanJobStarter for ScanJobManager {
                         Ok(scan_job) => {
                             let job_id = scan_job.job_id;
                             let dev_id = device.device_id.clone();
-                            if tx.send(QueuedScanJob { device, scan_job }).await.is_ok() {
+                            let queued = QueuedScanJob {
+                                scan_service_address: device.scan_service_address,
+                                scan_job,
+                                backend: scanner,
+                                completion_tx: None,
+                            };
+                            if tx.send(queued).await.is_ok() {
                                 info!(job_id, device_id = %dev_id, "Added new scan job to process");
                             }
                         }
@@ -359,6 +372,51 @@ impl ScanJobStarter for ScanJobManager {
                 }
             }
         });
+    }
+}
+
+impl DirectScanJobStarter for ScanJobManager {
+    fn start_direct_job(
+        &self,
+        device_id: String,
+        device_address: String,
+        mut ticket: ScanTicket,
+        backend: Arc<dyn ScannerBackend>,
+    ) -> oneshot::Receiver<()> {
+        if is_adf_source(ticket.input_source.as_deref()) {
+            ticket.images_to_transfer = 0;
+        }
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let tx = self.tx.clone();
+        let cancel = self.cancel.clone();
+
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => (),
+                res = backend.create_scan_job(&device_address, "", "", &ticket) => {
+                    match res {
+                        Ok(scan_job) => {
+                            let job_id = scan_job.job_id;
+                            let queued = QueuedScanJob {
+                                scan_service_address: device_address,
+                                scan_job,
+                                backend,
+                                completion_tx: Some(done_tx),
+                            };
+                            if tx.send(queued).await.is_ok() {
+                                info!(job_id, %device_id, "Added new direct scan job to process");
+                            }
+                        }
+                        Err(err) => {
+                            error!(%device_id, error = %err, "Failed to create direct scan job");
+                        }
+                    }
+                }
+            }
+        });
+
+        done_rx
     }
 }
 

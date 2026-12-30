@@ -619,13 +619,30 @@ fn build_scan_tickets(
                 }
                 None => p.resolution,
             };
+            let content_type = match (&p.mode, scanner_config) {
+                (Some(mode), None) if !mode.trim().is_empty() => mode.clone(),
+                (Some(mode), Some(cfg))
+                    if !mode.trim().is_empty()
+                        && cfg
+                            .content_types_supported
+                            .iter()
+                            .any(|ct| ct.eq_ignore_ascii_case(mode)) =>
+                {
+                    cfg.content_types_supported
+                        .iter()
+                        .find(|ct| ct.eq_ignore_ascii_case(mode))
+                        .cloned()
+                        .unwrap_or_else(|| negotiated_content_type.clone())
+                }
+                _ => negotiated_content_type.clone(),
+            };
             (
                 p.id.clone(),
                 ScanTicket {
                     format,
                     quality: negotiated_quality,
                     input_source: p.source.clone(),
-                    content_type: negotiated_content_type.clone(),
+                    content_type,
                     size_auto_detect: negotiated_auto_detect,
                     resolution,
                     image_converter: p.converter.clone(),

@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::config::{AppConfig, DEFAULT_TIMEOUT_SECS};
+use crate::config::{AppConfig, DEFAULT_TIMEOUT_SECS, SaneConfig};
 use crate::models::{
     ScanDestination, ScanDeviceMetadata, ScanJob, ScanTicket, ScannerBackend, ScannerConfiguration,
     Subscription, SubscriptionEventType,
@@ -174,6 +174,100 @@ impl ScannerBackend for WsScanner {
             )
         };
 
+        self.converter
+            .transform(
+                input_path,
+                converter_name,
+                converters,
+                Duration::from_secs(timeout_secs),
+            )
+            .await
+    }
+}
+
+/// Direct SANE-only [`ScannerBackend`] used by Canon MFNP push-scan jobs so they always
+/// scan via SANE and `sane.converters`, even when `[sane].enabled = false` for WSD jobs.
+pub struct SaneScannerBackend {
+    sane: Arc<SaneScanner>,
+    converter: ImageConverterService,
+    sane_config: Option<SaneConfig>,
+}
+
+impl SaneScannerBackend {
+    pub fn new(
+        sane: Arc<SaneScanner>,
+        converter: ImageConverterService,
+        sane_config: Option<SaneConfig>,
+    ) -> Self {
+        Self {
+            sane,
+            converter,
+            sane_config,
+        }
+    }
+}
+
+#[async_trait]
+impl ScannerBackend for SaneScannerBackend {
+    async fn subscribe(
+        &self,
+        _scan_service_address: &str,
+        _event_type: SubscriptionEventType,
+        _scan_destinations: &[ScanDestination],
+    ) -> Result<Subscription> {
+        bail!("WS-Eventing subscribe is not supported by direct SANE backend")
+    }
+
+    async fn renew_subscription(&self, _subscription: &Subscription) -> Result<DateTime<Utc>> {
+        bail!("WS-Eventing renew is not supported by direct SANE backend")
+    }
+
+    async fn unsubscribe(&self, _subscription: &Subscription) -> Result<()> {
+        bail!("WS-Eventing unsubscribe is not supported by direct SANE backend")
+    }
+
+    async fn get_scan_device_metadata(
+        &self,
+        _device_id: &str,
+        _mex_address: &str,
+    ) -> Result<ScanDeviceMetadata> {
+        bail!("WS-Transfer metadata is not supported by direct SANE backend")
+    }
+
+    async fn create_scan_job(
+        &self,
+        _scan_service_address: &str,
+        _scan_identifier: &str,
+        _destination_token: &str,
+        scan_ticket: &ScanTicket,
+    ) -> Result<ScanJob> {
+        let mut job = self.sane.create_scan_job(scan_ticket);
+        job.image_converter = scan_ticket.image_converter.clone();
+        Ok(job)
+    }
+
+    async fn cancel_scan_job(&self, _scan_service_address: &str, scan_job: &ScanJob) -> Result<()> {
+        self.sane.cancel_scan_job(scan_job);
+        Ok(())
+    }
+
+    async fn retrieve_image(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<PathBuf> {
+        self.sane
+            .retrieve_image(scan_service_address, scan_job)
+            .await
+    }
+
+    async fn convert_image(
+        &self,
+        input_path: PathBuf,
+        converter_name: Option<&str>,
+    ) -> Result<PathBuf> {
+        let converters = self.sane_config.as_ref().map(|s| &s.converters);
+        let timeout_secs = self
+            .sane_config
+            .as_ref()
+            .map(|s| s.timeout)
+            .unwrap_or(DEFAULT_TIMEOUT_SECS);
         self.converter
             .transform(
                 input_path,

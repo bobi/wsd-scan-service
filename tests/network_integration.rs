@@ -13,24 +13,32 @@ use chrono::Utc;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
-use wsd_scan_service::config::{AppConfig, ConverterConfig, DiscoveryConfig, ScanProfile, WsdConfig};
+use wsd_scan_service::config::{
+    AppConfig, ConverterConfig, DiscoveryConfig, MfnpClientConfig, MfnpConfig, SaneConfig,
+    ScanProfile, WsdConfig,
+};
 use wsd_scan_service::discovery::WsdUdpSocket;
 use wsd_scan_service::host::device_manager::DeviceManager;
 use wsd_scan_service::host::removal_tracker::DeviceRemovalTracker;
 use wsd_scan_service::host::repository::DeviceRepository;
 use wsd_scan_service::host::scan_job_manager::ScanJobManager;
 use wsd_scan_service::host::subscription_renew::SubscriptionRenewService;
-use wsd_scan_service::models::{
-    AppSequence, DeviceHandler, ScanDestination, ScanJobStarter, ScanTicket, ScannerBackend,
-    SubscriptionEndHandler, SubscriptionEventType,
+use wsd_scan_service::mfnp::{
+    MFNP_CMD_BUTTON, MFNP_CMD_DISCOVER, MFNP_EVENT_TYPE_SCAN, MFNP_STATUS_BUSY, MFNP_STATUS_BUTTON,
+    MFNP_STATUS_OK, MFNP_SUBCMD_ACK, MFNP_SUBCMD_POLL, MFNP_SUBCMD_REGISTER,
+    MFNP_SUBCMD_UNREGISTER, MFNP_TYPE_RESP, encode_header, run_mfnp,
 };
-use wsd_scan_service::scanner::WsScanner;
+use wsd_scan_service::models::{
+    AppSequence, DeviceHandler, DirectScanJobStarter, ScanDestination, ScanJobStarter, ScanTicket,
+    ScannerBackend, SubscriptionEndHandler, SubscriptionEventType,
+};
 use wsd_scan_service::scanner::callback::build_callback_router;
 use wsd_scan_service::scanner::converter::ImageConverterService;
 use wsd_scan_service::scanner::sane::SaneScanner;
 use wsd_scan_service::scanner::ws_eventing::WsEventingClient;
 use wsd_scan_service::scanner::ws_scan::WsScanClient;
 use wsd_scan_service::scanner::ws_transfer::WsTransferClient;
+use wsd_scan_service::scanner::{SaneScannerBackend, WsScanner};
 use wsd_scan_service::soap::client::SoapHttpClient;
 use wsd_scan_service::soap::{
     SoapFaultError, body_element, check_fault, child_text, create_request, find_child,
@@ -272,9 +280,11 @@ async fn ws_transfer_eventing_and_scan_clients_http_roundtrip() {
         renew_threshold: 60,
         sane: None,
         wsd: Some(WsdConfig {
+            enabled: true,
             timeout: 30,
             converters: HashMap::new(),
         }),
+        mfnp: None,
         discovery: DiscoveryConfig::default(),
     };
 
@@ -543,9 +553,11 @@ fn test_app_config(ip: &str, port: u16, output_dir: String, profiles: Vec<ScanPr
         renew_threshold: 60,
         sane: None,
         wsd: Some(WsdConfig {
+            enabled: true,
             timeout: 30,
             converters: HashMap::new(),
         }),
+        mfnp: None,
         profiles,
         discovery: DiscoveryConfig::default(),
     }
@@ -761,6 +773,7 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
             name: "Scan ADF 600".to_string(),
             resolution: 600,
             source: Some("ADF".to_string()),
+            mode: None,
             format: None,
             converter: None,
         }],
@@ -1008,6 +1021,7 @@ async fn callback_http_server_enforces_soap12_faults_and_handles_subscription_en
             name: "Scan 300".to_string(),
             resolution: 300,
             source: None,
+            mode: None,
             format: None,
             converter: None,
         }],
@@ -1399,6 +1413,7 @@ async fn subscription_renew_http_preserves_epr_recovers_on_unable_to_renew_and_h
             name: "Scan 300".to_string(),
             resolution: 300,
             source: None,
+            mode: None,
             format: None,
             converter: None,
         }],
@@ -1618,6 +1633,7 @@ async fn multi_xaddr_fallback_png_format_negotiation_and_get_elements_fault_tole
             name: "Scan 300".to_string(),
             resolution: 300,
             source: None,
+            mode: None,
             format: None,
             converter: None,
         }],
@@ -1872,11 +1888,13 @@ async fn background_converter_pipelines_pages_and_drains_on_graceful_shutdown() 
             name: "Slow ADF".to_string(),
             resolution: 300,
             source: Some("ADF".to_string()),
+            mode: None,
             format: None,
             converter: Some("slow".to_string()),
         }],
     );
     cfg.wsd = Some(WsdConfig {
+        enabled: true,
         timeout: 30,
         converters,
     });
@@ -2068,6 +2086,7 @@ async fn ipv6_loopback_end_to_end_callback_and_repository_matching() {
             name: "Scan IPv6".to_string(),
             resolution: 300,
             source: None,
+            mode: None,
             format: None,
             converter: None,
         }],
@@ -2175,4 +2194,242 @@ async fn ipv6_loopback_end_to_end_callback_and_repository_matching() {
 
     cancel.cancel();
     let _ = tokio::join!(job_task, http_task);
+}
+
+#[tokio::test]
+async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
+    let out_dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+
+    // Fake `scanimage` script that records its invocation and writes valid JPEG bytes
+    let calls_log = bin_dir.path().join("sane-calls.log");
+    let fake_scanimage = bin_dir.path().join("fake-scanimage.sh");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> {:?}\nout=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--output-file\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$out\" ]; then\n  printf '\\377\\330\\377\\331' > \"$out\"\nelse\n  printf '\\377\\330\\377\\331' > page-0001\n  printf '\\377\\330\\377\\331' > page-0002\n  exit 7\nfi\n",
+        calls_log.to_string_lossy()
+    );
+    std::fs::write(&fake_scanimage, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake_scanimage).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_scanimage, perms).unwrap();
+    }
+
+    // Mock Canon MF220 UDP server on loopback
+    let mock_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_udp.local_addr().unwrap().port();
+
+    let registered_names = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ack_count = Arc::new(AtomicU32::new(0));
+    let unregister_cookies = Arc::new(Mutex::new(Vec::<u32>::new()));
+
+    let reg_names_srv = Arc::clone(&registered_names);
+    let ack_cnt_srv = Arc::clone(&ack_count);
+    let unreg_srv = Arc::clone(&unregister_cookies);
+
+    let mock_cancel = CancellationToken::new();
+    let mock_cancel_srv = mock_cancel.clone();
+    let mock_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let mut poll_idx: u32 = 0;
+        let cookie: u32 = 0x0000_fa42;
+        loop {
+            let (n, peer) = tokio::select! {
+                _ = mock_cancel_srv.cancelled() => break,
+                res = mock_udp.recv_from(&mut buf) => match res {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            };
+            if n < 16 || &buf[0..4] != b"MFNP" {
+                continue;
+            }
+            let cmd = buf[5];
+            let seq = u32::from_be_bytes(buf[6..10].try_into().unwrap());
+            match cmd {
+                MFNP_CMD_DISCOVER => {
+                    let mut resp = encode_header(MFNP_TYPE_RESP, MFNP_CMD_DISCOVER, seq, 0, 16).to_vec();
+                    resp.extend_from_slice(&[
+                        0x00, 0x01, 0x08, 0x00, 0x06, 0x04,
+                        0x74, 0xc6, 0x3b, 0x8e, 0x2f, 0xfc,
+                        127, 0, 0, 1,
+                    ]);
+                    let _ = mock_udp.send_to(&resp, peer).await;
+                }
+                MFNP_CMD_BUTTON if n >= 96 => {
+                    let subcmd = u16::from_be_bytes(buf[16..18].try_into().unwrap());
+                    let req_cookie = u32::from_be_bytes(buf[20..24].try_into().unwrap());
+                    let host_end = buf[24..88].iter().position(|&b| b == 0).unwrap_or(64);
+                    let host = String::from_utf8_lossy(&buf[24..24 + host_end]).to_string();
+
+                    match subcmd {
+                        MFNP_SUBCMD_UNREGISTER => {
+                            if req_cookie != 0 {
+                                unreg_srv.lock().unwrap().push(req_cookie);
+                            }
+                            let mut resp = encode_header(MFNP_TYPE_RESP, MFNP_CMD_BUTTON, seq, 0, 16).to_vec();
+                            resp.extend_from_slice(&MFNP_STATUS_OK.to_be_bytes());
+                            resp.extend_from_slice(&req_cookie.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            let _ = mock_udp.send_to(&resp, peer).await;
+                        }
+                        MFNP_SUBCMD_REGISTER => {
+                            reg_names_srv.lock().unwrap().push(host);
+                            let mut resp = encode_header(MFNP_TYPE_RESP, MFNP_CMD_BUTTON, seq, 0, 16).to_vec();
+                            resp.extend_from_slice(&MFNP_STATUS_OK.to_be_bytes());
+                            resp.extend_from_slice(&cookie.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            let _ = mock_udp.send_to(&resp, peer).await;
+                        }
+                        MFNP_SUBCMD_POLL => {
+                            poll_idx += 1;
+                            // Poll 1: idle; Poll 2: B&W button (0x02); Poll 3: busy; Poll 4: ADF Custom 2 (0x04); rest: idle
+                            let (status, event_type, btn) = match poll_idx {
+                                2 => (MFNP_STATUS_BUTTON, MFNP_EVENT_TYPE_SCAN, 2u8),
+                                3 => (MFNP_STATUS_BUSY, 0, 0),
+                                4 => (MFNP_STATUS_BUTTON, MFNP_EVENT_TYPE_SCAN, 4u8),
+                                _ => (MFNP_STATUS_OK, 0, 0),
+                            };
+                            let mut resp = encode_header(MFNP_TYPE_RESP, MFNP_CMD_BUTTON, seq, 0, 21).to_vec();
+                            resp.extend_from_slice(&status.to_be_bytes());
+                            resp.extend_from_slice(&cookie.to_be_bytes());
+                            resp.extend_from_slice(&5u32.to_be_bytes());
+                            resp.extend_from_slice(&event_type.to_be_bytes());
+                            resp.extend_from_slice(&[btn, 0, 0, 0, 0]);
+                            let _ = mock_udp.send_to(&resp, peer).await;
+                        }
+                        MFNP_SUBCMD_ACK => {
+                            ack_cnt_srv.fetch_add(1, Ordering::Relaxed);
+                            let mut resp = encode_header(MFNP_TYPE_RESP, MFNP_CMD_BUTTON, seq, 0, 16).to_vec();
+                            resp.extend_from_slice(&MFNP_STATUS_OK.to_be_bytes());
+                            resp.extend_from_slice(&cookie.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            let _ = mock_udp.send_to(&resp, peer).await;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let profiles = vec![
+        ScanProfile {
+            id: "p1".to_string(),
+            name: "Gray 300".to_string(),
+            resolution: 300,
+            source: None,
+            mode: Some("Gray".to_string()),
+            format: None,
+            converter: None,
+        },
+        ScanProfile {
+            id: "p2".to_string(),
+            name: "ADF 300".to_string(),
+            resolution: 300,
+            source: Some("ADF".to_string()),
+            mode: Some("Color".to_string()),
+            format: None,
+            converter: None,
+        },
+    ];
+
+    let sane_cfg = SaneConfig {
+        enabled: false, // Prove MFNP works with SANE even when WSD has sane.enabled = false!
+        device: "pixma:MF220_{Ip}".to_string(),
+        command: Some(fake_scanimage.to_string_lossy().into_owned()),
+        args: vec![],
+        format: None,
+        timeout: 30,
+        converters: HashMap::new(),
+    };
+
+    let mut buttons = HashMap::new();
+    buttons.insert("bw".to_string(), "Gray 300".to_string());
+    buttons.insert("custom2".to_string(), "ADF 300".to_string());
+
+    let mfnp_cfg = MfnpConfig {
+        enabled: true,
+        host: Some("127.0.0.1".to_string()),
+        port: mock_port,
+        poll_interval_ms: 40,
+        timeout_ms: 500,
+        clients: vec![MfnpClientConfig {
+            name: "TestMac".to_string(),
+            host_name: Some("TestMac".to_string()),
+            buttons,
+        }],
+    };
+
+    let mut app_cfg = test_app_config(
+        "127.0.0.1",
+        5000,
+        out_dir.path().to_string_lossy().into_owned(),
+        profiles.clone(),
+    );
+    app_cfg.sane = Some(sane_cfg.clone());
+
+    let cancel = CancellationToken::new();
+    let sane_scanner = Arc::new(SaneScanner::new(Some(sane_cfg.clone())));
+    let converter = ImageConverterService::from_current_dir();
+    let wsd_scanner: Arc<dyn ScannerBackend> = Arc::new(WsScanner::new(
+        SoapHttpClient::new().unwrap(),
+        Arc::clone(&sane_scanner),
+        converter.clone(),
+        app_cfg.clone(),
+    ));
+    let sane_backend: Arc<dyn ScannerBackend> = Arc::new(SaneScannerBackend::new(
+        Arc::clone(&sane_scanner),
+        converter,
+        Some(sane_cfg),
+    ));
+
+    let repo = Arc::new(DeviceRepository::new());
+    let (scan_job_manager, scan_job_rx) =
+        ScanJobManager::new(app_cfg, repo, wsd_scanner, cancel.clone());
+    let job_task = tokio::spawn(Arc::clone(&scan_job_manager).run_processor(scan_job_rx));
+
+    let starter: Arc<dyn DirectScanJobStarter> = scan_job_manager.clone();
+    let mfnp_task = tokio::spawn(run_mfnp(
+        mfnp_cfg,
+        profiles,
+        starter,
+        sane_backend,
+        cancel.clone(),
+    ));
+
+    // Wait for 1 flatbed page (B&W button) + 2 ADF batch pages (Custom 2 button) = 3 output files
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_dir(out_dir.path()).unwrap().count() == 3
+            || tokio::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 3);
+    assert_eq!(ack_count.load(Ordering::Relaxed), 2);
+    assert_eq!(*registered_names.lock().unwrap(), vec!["TestMac".to_string()]);
+
+    let sane_calls = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(sane_calls.contains("--device pixma:MF220_127.0.0.1"), "calls: {sane_calls}");
+    assert!(sane_calls.contains("--mode Gray"), "calls: {sane_calls}");
+    assert!(sane_calls.contains("--source Automatic Document Feeder"), "calls: {sane_calls}");
+
+    // Graceful shutdown must send sub=0x0000 unregister with the assigned cookie
+    cancel.cancel();
+    mfnp_task.await.unwrap().unwrap();
+    job_task.await.unwrap();
+    mock_cancel.cancel();
+    let _ = mock_task.await;
+
+    assert_eq!(*unregister_cookies.lock().unwrap(), vec![0x0000_fa42]);
 }

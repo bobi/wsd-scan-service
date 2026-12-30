@@ -70,6 +70,16 @@ impl ScannerConfiguration {
     }
 }
 
+/// Returns `true` when the input source selects an automatic document feeder (simplex or duplex).
+pub fn is_adf_source(source: Option<&str>) -> bool {
+    source.is_some_and(|s| {
+        s.eq_ignore_ascii_case("ADF")
+            || s.eq_ignore_ascii_case("ADFDuplex")
+            || s.eq_ignore_ascii_case("Automatic Document Feeder")
+            || s.eq_ignore_ascii_case("ADF Duplex")
+    })
+}
+
 /// Snaps `requested` DPI to the nearest scanner-supported value `>= requested`, or to the highest
 /// supported value when `requested` exceeds the scanner's maximum. Returns `requested` unchanged
 /// when `supported` is empty.
@@ -262,6 +272,18 @@ pub trait ScanJobStarter: Send + Sync {
         scan_identifier: String,
         input_source: Option<String>,
     );
+}
+
+/// Starts a scan job directly against a target scanner address and backend (used by Canon MFNP).
+/// The returned receiver resolves once the scanner transfer finishes (while background post-processing may continue).
+pub trait DirectScanJobStarter: Send + Sync {
+    fn start_direct_job(
+        &self,
+        device_id: String,
+        device_address: String,
+        ticket: ScanTicket,
+        backend: std::sync::Arc<dyn ScannerBackend>,
+    ) -> tokio::sync::oneshot::Receiver<()>;
 }
 
 #[async_trait]

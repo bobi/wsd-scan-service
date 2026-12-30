@@ -17,6 +17,10 @@ pub const DEFAULT_REMOVAL_GRACE_MS: u64 = 10_000;
 pub const DEFAULT_RENEW_CHECK_INTERVAL: u64 = 10;
 pub const DEFAULT_RENEW_THRESHOLD: u64 = 60;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_MFNP_PORT: u16 = 8610;
+pub const DEFAULT_MFNP_POLL_INTERVAL_MS: u64 = 4_000;
+pub const DEFAULT_MFNP_TIMEOUT_MS: u64 = 3_000;
+pub const MFNP_MAX_NAME_LEN: usize = 63;
 const IP_PROBE_ADDR: &str = "8.8.8.8:80";
 const IPV6_PROBE_ADDR: &str = "[2001:4860:4860::8888]:80";
 
@@ -102,6 +106,9 @@ pub struct AppConfig {
     pub wsd: Option<WsdConfig>,
 
     #[serde(default)]
+    pub mfnp: Option<MfnpConfig>,
+
+    #[serde(default)]
     pub profiles: Vec<ScanProfile>,
 
     #[serde(default)]
@@ -120,6 +127,9 @@ pub struct ScanProfile {
 
     #[serde(default)]
     pub source: Option<String>,
+
+    #[serde(default)]
+    pub mode: Option<String>,
 
     #[serde(default)]
     pub format: Option<String>,
@@ -155,11 +165,69 @@ pub struct SaneConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WsdConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
     #[serde(default = "default_timeout")]
     pub timeout: u64,
 
     #[serde(default)]
     pub converters: HashMap<String, ConverterConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MfnpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Canon scanner IP or hostname. If omitted, auto-discovers via UDP broadcast on `port`.
+    #[serde(default)]
+    pub host: Option<String>,
+
+    #[serde(default = "default_mfnp_port")]
+    pub port: u16,
+
+    #[serde(default = "default_mfnp_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+
+    #[serde(default = "default_mfnp_timeout_ms")]
+    pub timeout_ms: u64,
+
+    /// Virtual computer names registered on the Canon scanner's LCD menu.
+    /// If omitted, a single default client is registered mapping buttons 1..=4 to the first 4 profiles.
+    #[serde(default)]
+    pub clients: Vec<MfnpClientConfig>,
+}
+
+impl Default for MfnpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: None,
+            port: default_mfnp_port(),
+            poll_interval_ms: default_mfnp_poll_interval_ms(),
+            timeout_ms: default_mfnp_timeout_ms(),
+            clients: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MfnpClientConfig {
+    /// Display name shown on the Canon scanner's LCD menu (max 63 bytes).
+    pub name: String,
+
+    /// Optional MFNP protocol hostname field (defaults to the OS hostname for a single client
+    /// so `sane-pixma` `cmd=0x10` scan sessions match the registered push-scan client).
+    #[serde(default)]
+    pub host_name: Option<String>,
+
+    /// Button mapping: key is "1".."4" or alias ("color", "bw", "custom1", "custom2"),
+    /// value is a profile `name` or `id` (e.g. "p1") from `[[profiles]]`.
+    #[serde(default)]
+    pub buttons: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -238,6 +306,22 @@ fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_mfnp_port() -> u16 {
+    DEFAULT_MFNP_PORT
+}
+
+fn default_mfnp_poll_interval_ms() -> u64 {
+    DEFAULT_MFNP_POLL_INTERVAL_MS
+}
+
+fn default_mfnp_timeout_ms() -> u64 {
+    DEFAULT_MFNP_TIMEOUT_MS
+}
+
 fn default_instance_id() -> u32 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -298,7 +382,19 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    pub fn wsd_enabled(&self) -> bool {
+        self.wsd.as_ref().map(|w| w.enabled).unwrap_or(true)
+    }
+
+    pub fn mfnp_enabled(&self) -> bool {
+        self.mfnp.as_ref().is_some_and(|m| m.enabled)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if !self.wsd_enabled() && !self.mfnp_enabled() {
+            bail!("At least one scan protocol must be enabled ([wsd] or [mfnp])");
+        }
+
         if self.subscription_ttl == 0 {
             bail!("subscription_ttl must be greater than 0");
         }
@@ -310,8 +406,21 @@ impl AppConfig {
             );
         }
 
+        if self.mfnp_enabled() {
+            let has_sane_device = self
+                .sane
+                .as_ref()
+                .is_some_and(|s| !s.device.trim().is_empty());
+            if !has_sane_device {
+                bail!("sane.device must be configured when mfnp.enabled is true");
+            }
+            if let Some(mfnp) = &self.mfnp {
+                crate::mfnp::validate_config(mfnp, &self.profiles)?;
+            }
+        }
+
         if let Some(sane) = &self.sane
-            && sane.enabled
+            && (sane.enabled || self.mfnp_enabled())
             && sane.format.as_deref().is_some_and(|f| !f.is_empty())
         {
             let has_default = sane

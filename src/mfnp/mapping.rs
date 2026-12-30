@@ -1,0 +1,301 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::{MFNP_MAX_NAME_LEN, MfnpConfig, ScanProfile};
+use crate::models::{ScanTicket, is_adf_source};
+
+#[derive(Debug, Clone)]
+pub struct ResolvedMfnpClient {
+    /// Display label sent in `sub=0x0001` extra[195] (shown on Canon LCD).
+    pub name: String,
+    /// Protocol hostname sent in `host[64]` (matched by Canon against `sane-pixma` `cmd=0x10`).
+    pub host_name: String,
+    pub buttons: HashMap<u8, ScanProfile>,
+}
+
+pub fn parse_button_key(key: &str) -> Result<u8> {
+    let normalized = key.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "color" | "color_scan" | "color-scan" => Ok(1),
+        "bw" | "b&w" | "gray" | "grayscale" | "bw_scan" | "bw-scan" => Ok(2),
+        "custom1" | "custom_1" | "custom-1" => Ok(3),
+        "custom2" | "custom_2" | "custom-2" => Ok(4),
+        other => {
+            let parsed: u8 = other.parse().with_context(|| {
+                format!(
+                    "Invalid mfnp button key '{key}': expected 1..=255 or alias (color, bw, custom1, custom2)"
+                )
+            })?;
+            if parsed == 0 {
+                bail!("Invalid mfnp button key '{key}': button code must be >= 1");
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+pub fn button_label(code: u8) -> &'static str {
+    match code {
+        1 => "Color Scan",
+        2 => "B&W Scan",
+        3 => "Custom 1",
+        4 => "Custom 2",
+        _ => "Button",
+    }
+}
+
+pub fn validate_config(mfnp: &MfnpConfig, profiles: &[ScanProfile]) -> Result<()> {
+    if mfnp.port == 0 {
+        bail!("mfnp.port must be greater than 0");
+    }
+    if mfnp.poll_interval_ms == 0 {
+        bail!("mfnp.poll_interval_ms must be greater than 0");
+    }
+    if mfnp.timeout_ms == 0 {
+        bail!("mfnp.timeout_ms must be greater than 0");
+    }
+    if let Some(host) = &mfnp.host
+        && host.trim().is_empty()
+    {
+        bail!("mfnp.host must not be empty when specified");
+    }
+    let _ = resolve_clients(mfnp, profiles)?;
+    Ok(())
+}
+
+pub fn resolve_clients(
+    mfnp: &MfnpConfig,
+    profiles: &[ScanProfile],
+) -> Result<Vec<ResolvedMfnpClient>> {
+    if mfnp.clients.is_empty() {
+        if profiles.is_empty() {
+            bail!("At least one [[profiles]] entry must be configured when mfnp.enabled is true");
+        }
+        let default_name = system_hostname().to_string();
+        return Ok(vec![ResolvedMfnpClient {
+            name: default_name.clone(),
+            host_name: default_name,
+            buttons: default_button_mapping(profiles),
+        }]);
+    }
+
+    let mut seen_names = HashSet::new();
+    let mut resolved = Vec::with_capacity(mfnp.clients.len());
+    let single_client = mfnp.clients.len() == 1;
+
+    for client in &mfnp.clients {
+        let name = client.name.trim();
+        if name.is_empty() {
+            bail!("mfnp.clients[].name must not be empty");
+        }
+        if name.len() > MFNP_MAX_NAME_LEN {
+            bail!(
+                "mfnp.clients[].name '{}' exceeds {} bytes",
+                name,
+                MFNP_MAX_NAME_LEN
+            );
+        }
+        if !seen_names.insert(name.to_string()) {
+            bail!("Duplicate mfnp.clients[].name '{}'", name);
+        }
+
+        let host_name = match &client.host_name {
+            Some(explicit) => {
+                let trimmed = explicit.trim();
+                if trimmed.is_empty() || trimmed.len() > MFNP_MAX_NAME_LEN {
+                    bail!(
+                        "mfnp.clients[].host_name '{}' must be 1..={} bytes",
+                        trimmed,
+                        MFNP_MAX_NAME_LEN
+                    );
+                }
+                trimmed.to_string()
+            }
+            None if single_client => system_hostname().to_string(),
+            None => name.to_string(),
+        };
+
+        let buttons = if client.buttons.is_empty() {
+            if profiles.is_empty() {
+                bail!(
+                    "mfnp client '{}' has no button mappings and [[profiles]] is empty",
+                    name
+                );
+            }
+            default_button_mapping(profiles)
+        } else {
+            let mut map = HashMap::with_capacity(client.buttons.len());
+            for (raw_key, profile_ref) in &client.buttons {
+                let code = parse_button_key(raw_key)?;
+                let profile = find_profile(profiles, profile_ref).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "mfnp client '{}' button '{}' references unknown profile '{}'",
+                        name,
+                        raw_key,
+                        profile_ref
+                    )
+                })?;
+                if map.insert(code, profile.clone()).is_some() {
+                    bail!(
+                        "mfnp client '{}' maps button {} more than once",
+                        name,
+                        code
+                    );
+                }
+            }
+            map
+        };
+
+        resolved.push(ResolvedMfnpClient {
+            name: name.to_string(),
+            host_name,
+            buttons,
+        });
+    }
+
+    Ok(resolved)
+}
+
+pub fn build_scan_ticket(profile: &ScanProfile) -> ScanTicket {
+    ScanTicket {
+        format: profile.format.clone().unwrap_or_else(|| "jfif".to_string()),
+        quality: 100,
+        input_source: profile.source.clone(),
+        content_type: profile.mode.clone().unwrap_or_else(|| "Photo".to_string()),
+        size_auto_detect: true,
+        images_to_transfer: if is_adf_source(profile.source.as_deref()) {
+            0
+        } else {
+            1
+        },
+        resolution: profile.resolution,
+        image_converter: profile.converter.clone(),
+    }
+}
+
+fn default_button_mapping(profiles: &[ScanProfile]) -> HashMap<u8, ScanProfile> {
+    profiles
+        .iter()
+        .take(4)
+        .enumerate()
+        .map(|(idx, p)| ((idx + 1) as u8, p.clone()))
+        .collect()
+}
+
+fn find_profile<'a>(profiles: &'a [ScanProfile], query: &str) -> Option<&'a ScanProfile> {
+    let q = query.trim();
+    profiles
+        .iter()
+        .find(|p| p.name == q || p.id == q)
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(q) || p.id.eq_ignore_ascii_case(q))
+        })
+}
+
+fn system_hostname() -> &'static str {
+    static HOSTNAME: OnceLock<String> = OnceLock::new();
+    HOSTNAME.get_or_init(|| {
+        let raw = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_default();
+
+        let sanitized: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .take(MFNP_MAX_NAME_LEN)
+            .collect();
+
+        if sanitized.is_empty() {
+            "WsdScanService".to_string()
+        } else {
+            sanitized
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MfnpClientConfig;
+
+    #[test]
+    fn resolves_client_button_aliases_and_rejects_invalid_mappings() {
+        let profiles = vec![
+            ScanProfile {
+                id: "p1".to_string(),
+                name: "Color 300".to_string(),
+                resolution: 300,
+                source: None,
+                mode: Some("Color".to_string()),
+                format: None,
+                converter: None,
+            },
+            ScanProfile {
+                id: "p2".to_string(),
+                name: "Gray 300".to_string(),
+                resolution: 300,
+                source: None,
+                mode: Some("Gray".to_string()),
+                format: None,
+                converter: Some("autocrop".to_string()),
+            },
+        ];
+
+        let mut buttons = HashMap::new();
+        buttons.insert("color".to_string(), "Color 300".to_string());
+        buttons.insert("bw".to_string(), "p2".to_string());
+        buttons.insert("3".to_string(), "Color 300".to_string());
+
+        let mfnp = MfnpConfig {
+            enabled: true,
+            host: Some("192.168.8.20".to_string()),
+            clients: vec![MfnpClientConfig {
+                name: "Scan Server".to_string(),
+                host_name: None,
+                buttons,
+            }],
+            ..MfnpConfig::default()
+        };
+
+        let resolved = resolve_clients(&mfnp, &profiles).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].buttons[&1].name, "Color 300");
+        assert_eq!(resolved[0].buttons[&2].name, "Gray 300");
+        assert_eq!(resolved[0].buttons[&3].name, "Color 300");
+
+        // Duplicate alias ("1" and "color") must fail
+        let mut dup = HashMap::new();
+        dup.insert("1".to_string(), "Color 300".to_string());
+        dup.insert("color".to_string(), "Gray 300".to_string());
+        let bad_mfnp = MfnpConfig {
+            enabled: true,
+            clients: vec![MfnpClientConfig {
+                name: "Scan Server".to_string(),
+                host_name: None,
+                buttons: dup,
+            }],
+            ..MfnpConfig::default()
+        };
+        assert!(resolve_clients(&bad_mfnp, &profiles).is_err());
+    }
+}

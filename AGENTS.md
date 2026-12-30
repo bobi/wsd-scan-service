@@ -46,6 +46,7 @@ This is a Rust (`tokio` + `axum` + `reqwest` + `roxmltree`) implementation of th
 | **`src/wsd.rs`** | Centralized WSD/SOAP/WS-Discovery protocol namespaces, actions, and multicast constants |
 | **`src/soap/`** | SOAP 1.2 + WS-Addressing (August 2004) envelopes, `SoapHttpClient`, and `multipart/related` MTOM/XOP parser |
 | **`src/discovery/`** | WS-Discovery over UDP multicast (`239.255.255.250:3702` / `[ff02::c]:3702`), deduplication, Probe publisher, Hello/Bye/ProbeMatches/ResolveMatches parsing |
+| **`src/mfnp/`** | Optional Canon MFNP UDP (`8610`) push-scan client: discovery, registration, button polling, ACK, keepalive, and profile-to-button mapping |
 | **`src/scanner/`** | WS-Transfer, WS-Eventing, WSD Scan, `axum` HTTP callback endpoint, SANE `scanimage` wrapper, `ImageConverterService`, and `ProcessRunner` |
 | **`src/host/`** | `DeviceRepository`, `DeviceRemovalTracker`, `DeviceManager`, `SubscriptionRenewService`, `ScanJobManager`, and `file_utils` |
 

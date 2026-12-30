@@ -11,7 +11,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::config::{DEFAULT_TIMEOUT_SECS, SaneConfig};
-use crate::models::{ScanJob, ScanTicket};
+use crate::models::{ScanJob, ScanTicket, is_adf_source};
 use crate::scanner::process::{ProcessError, replace_named_parameters, run_process};
 use crate::soap::SoapFaultError;
 use crate::wsd::scan;
@@ -189,15 +189,6 @@ impl SaneScanner {
     }
 }
 
-fn is_adf_source(source: Option<&str>) -> bool {
-    source.is_some_and(|s| {
-        s.eq_ignore_ascii_case("ADF")
-            || s.eq_ignore_ascii_case("ADFDuplex")
-            || s.eq_ignore_ascii_case("Automatic Document Feeder")
-            || s.eq_ignore_ascii_case("ADF Duplex")
-    })
-}
-
 fn no_images_available_error() -> anyhow::Error {
     SoapFaultError {
         code: Some("s:Sender".to_string()),
@@ -219,8 +210,10 @@ fn build_common_args(
     params.insert("Ip", extract_device_address(scan_service_address));
     let device = replace_named_parameters(&sane_cfg.device, &params);
 
-    let mode = match ticket.content_type.as_str() {
-        "Photo" => "Color",
+    let mode = match ticket.content_type.trim() {
+        "Photo" | "Color" | "color" => "Color",
+        "Gray" | "gray" | "Grayscale" | "grayscale" | "BW" | "bw" | "B&W" | "b&w" => "Gray",
+        "Lineart" | "lineart" => "Lineart",
         other => other,
     };
     let source = match ticket.input_source.as_deref() {

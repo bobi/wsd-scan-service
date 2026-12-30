@@ -221,6 +221,7 @@ pub(crate) mod test_support {
                 name: "Scan 300".to_string(),
                 resolution: 300,
                 source: None,
+                mode: None,
                 format: None,
                 converter: None,
             }],
@@ -230,6 +231,7 @@ pub(crate) mod test_support {
             renew_threshold: 60,
             sane: None,
             wsd: None,
+            mfnp: None,
             discovery: DiscoveryConfig::default(),
         }
     }

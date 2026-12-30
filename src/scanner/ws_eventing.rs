@@ -616,6 +616,7 @@ mod tests {
             renew_threshold: 60,
             sane: None,
             wsd: None,
+            mfnp: None,
             profiles: vec![],
             discovery: crate::config::DiscoveryConfig::default(),
         };
