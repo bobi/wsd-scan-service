@@ -27,8 +27,6 @@ pub fn parse_soap_response(content: &[u8], content_type: Option<&str>) -> Result
 
     let charset = content_type.and_then(|ct| extract_header_param(ct, "charset"));
     let xml = decode_xml_bytes_with_charset(content, charset.as_deref())?;
-    // Validate XML parses cleanly
-    roxmltree::Document::parse(&xml).context("Failed to parse SOAP XML response")?;
 
     Ok(SoapMessageResponse {
         envelope_xml: xml,
@@ -38,7 +36,7 @@ pub fn parse_soap_response(content: &[u8], content_type: Option<&str>) -> Result
 
 pub fn extract_binary_data(
     container: Node<'_, '_>,
-    attachments: &HashMap<String, Vec<u8>>,
+    attachments: &mut HashMap<String, Vec<u8>>,
 ) -> Result<Option<Vec<u8>>> {
     if let Some(include) = container
         .descendants()
@@ -58,7 +56,7 @@ pub fn extract_binary_data(
         let decoded = percent_decode(raw_cid);
         let cid = trim_angle_brackets(&decoded);
 
-        return attachments.get(cid).cloned().map(Some).ok_or_else(|| {
+        return attachments.remove(cid).map(Some).ok_or_else(|| {
             let available: Vec<&str> = attachments.keys().map(String::as_str).collect();
             anyhow::anyhow!(
                 "MTOM attachment not found for Content-ID '{cid}' (available: {available:?})"
@@ -126,7 +124,6 @@ fn parse_multipart(content: &[u8], content_type: &str) -> Result<SoapMessageResp
         .as_deref()
         .and_then(|ct| extract_header_param(ct, "charset"));
     let envelope_xml = decode_xml_bytes_with_charset(&root.body, root_charset.as_deref())?;
-    roxmltree::Document::parse(&envelope_xml).context("Failed to parse root SOAP XML part")?;
 
     Ok(SoapMessageResponse {
         envelope_xml,
@@ -339,10 +336,23 @@ fn find_header_body_split(data: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    let (&first, rest) = needle.split_first()?;
+    if needle.len() > haystack.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let last_start = haystack.len() - needle.len();
+    let mut offset = 0;
+    while offset <= last_start {
+        let rel = haystack[offset..=last_start]
+            .iter()
+            .position(|&b| b == first)?;
+        let pos = offset + rel;
+        if haystack[pos + 1..pos + needle.len()] == *rest {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
 }
 
 /// Extracts a named RFC 2045 parameter from a `Content-Type` header, respecting quoted strings
@@ -543,14 +553,14 @@ mod tests {
         let ct = format!(
             r#"multipart/related; type="application/xop+xml"; start-info="application/soap+xml; start=\"<fake>\"; action=\"http://example.org\""; start="<root@scanner.local>"; boundary="{boundary}""#
         );
-        let parsed = parse_soap_response(&raw, Some(&ct)).unwrap();
+        let mut parsed = parse_soap_response(&raw, Some(&ct)).unwrap();
         let doc = roxmltree::Document::parse(&parsed.envelope_xml).unwrap();
         let body = body_element(&doc).unwrap();
         let scan_data = find_child(body, scan::NS, "RetrieveImageResponse")
             .and_then(|r| find_child(r, scan::NS, "ScanData"))
             .unwrap();
 
-        let extracted = extract_binary_data(scan_data, &parsed.attachments)
+        let extracted = extract_binary_data(scan_data, &mut parsed.attachments)
             .unwrap()
             .unwrap();
         assert_eq!(extracted, jpeg_bytes);
@@ -571,7 +581,7 @@ mod tests {
             BASE64.encode(&expected)
         );
 
-        let parsed =
+        let mut parsed =
             parse_soap_response(xml.as_bytes(), Some("application/soap+xml; charset=utf-8")).unwrap();
         let doc = roxmltree::Document::parse(&parsed.envelope_xml).unwrap();
         let body = body_element(&doc).unwrap();
@@ -579,7 +589,7 @@ mod tests {
             .and_then(|r| find_child(r, scan::NS, "ScanData"))
             .unwrap();
 
-        let extracted = extract_binary_data(scan_data, &parsed.attachments)
+        let extracted = extract_binary_data(scan_data, &mut parsed.attachments)
             .unwrap()
             .unwrap();
         assert_eq!(extracted, expected);
@@ -638,14 +648,14 @@ mod tests {
         let ct = format!(
             "multipart/related; boundary=\"{boundary}\"; type=\"application/xop+xml\"; start=\"<root@>\""
         );
-        let parsed = parse_soap_response(&raw, Some(&ct)).unwrap();
+        let mut parsed = parse_soap_response(&raw, Some(&ct)).unwrap();
         let doc = roxmltree::Document::parse(&parsed.envelope_xml).unwrap();
         let body = body_element(&doc).unwrap();
         let scan_data = find_child(body, scan::NS, "RetrieveImageResponse")
             .and_then(|r| find_child(r, scan::NS, "ScanData"))
             .unwrap();
 
-        let extracted = extract_binary_data(scan_data, &parsed.attachments)
+        let extracted = extract_binary_data(scan_data, &mut parsed.attachments)
             .unwrap()
             .unwrap();
         assert_eq!(extracted, jpeg_bytes);

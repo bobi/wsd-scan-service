@@ -56,11 +56,16 @@ impl WsScanClient {
             &[("wscn", scan::NS)],
         );
 
-        let response = self
-            .soap
-            .send(scan_service_address, &request, Some(self.timeout), false)
-            .await?;
-        parse_scanner_configuration(&response.envelope_xml)
+        self.soap
+            .send_and_parse(
+                scan_service_address,
+                scan::action::GET_SCANNER_ELEMENTS,
+                &request,
+                Some(self.timeout),
+                false,
+                |doc, _| parse_scanner_configuration_doc(doc),
+            )
+            .await
     }
 
     pub async fn create_scan_job(
@@ -124,45 +129,51 @@ impl WsScanClient {
             &[("wscn", scan::NS)],
         );
 
-        let response = self
-            .soap
-            .send(scan_service_address, &request, Some(self.timeout), false)
-            .await?;
-        let doc = roxmltree::Document::parse(&response.envelope_xml)?;
-        let resp_body = body_element(&doc)?;
-        let create_resp = find_child(resp_body, scan::NS, "CreateScanJobResponse")
-            .ok_or_else(|| anyhow::anyhow!("Missing CreateScanJobResponse element"))?;
+        self.soap
+            .send_and_parse(
+                scan_service_address,
+                scan::action::CREATE_JOB,
+                &request,
+                Some(self.timeout),
+                false,
+                |doc, _| {
+                    let resp_body = body_element(doc)?;
+                    let create_resp = find_child(resp_body, scan::NS, "CreateScanJobResponse")
+                        .ok_or_else(|| anyhow::anyhow!("Missing CreateScanJobResponse element"))?;
 
-        let job_id: u32 = child_text(create_resp, scan::NS, "JobId")
-            .ok_or_else(|| anyhow::anyhow!("CreateScanJobResponse is missing JobId"))?
-            .parse()
-            .context("Invalid JobId in CreateScanJobResponse")?;
+                    let job_id: u32 = child_text(create_resp, scan::NS, "JobId")
+                        .ok_or_else(|| anyhow::anyhow!("CreateScanJobResponse is missing JobId"))?
+                        .parse()
+                        .context("Invalid JobId in CreateScanJobResponse")?;
 
-        let job_token = child_text(create_resp, scan::NS, "JobToken")
-            .ok_or_else(|| anyhow::anyhow!("CreateScanJobResponse is missing JobToken"))?;
+                    let job_token = child_text(create_resp, scan::NS, "JobToken")
+                        .ok_or_else(|| anyhow::anyhow!("CreateScanJobResponse is missing JobToken"))?;
 
-        let final_params = find_child(create_resp, scan::NS, "DocumentFinalParameters");
-        let images_to_transfer: u32 = final_params
-            .and_then(|p| child_text(p, scan::NS, "ImagesToTransfer"))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "CreateScanJobResponse is missing DocumentFinalParameters/ImagesToTransfer"
-                )
-            })?
-            .parse()
-            .context("Invalid ImagesToTransfer in CreateScanJobResponse")?;
+                    let final_params = find_child(create_resp, scan::NS, "DocumentFinalParameters");
+                    let images_to_transfer: u32 = final_params
+                        .and_then(|p| child_text(p, scan::NS, "ImagesToTransfer"))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "CreateScanJobResponse is missing DocumentFinalParameters/ImagesToTransfer"
+                            )
+                        })?
+                        .parse()
+                        .context("Invalid ImagesToTransfer in CreateScanJobResponse")?;
 
-        let document_format = final_params
-            .and_then(|p| child_text(p, scan::NS, "Format"))
-            .or_else(|| Some(ticket.format.clone()));
+                    let document_format = final_params
+                        .and_then(|p| child_text(p, scan::NS, "Format"))
+                        .or_else(|| Some(ticket.format.clone()));
 
-        Ok(ScanJob {
-            job_id,
-            job_token,
-            images_to_transfer,
-            document_format,
-            image_converter: ticket.image_converter.clone(),
-        })
+                    Ok(ScanJob {
+                        job_id,
+                        job_token,
+                        images_to_transfer,
+                        document_format,
+                        image_converter: ticket.image_converter.clone(),
+                    })
+                },
+            )
+            .await
     }
 
     pub async fn cancel_scan_job(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<()> {
@@ -179,7 +190,13 @@ impl WsScanClient {
         );
 
         self.soap
-            .send(scan_service_address, &request, Some(self.timeout), true)
+            .send(
+                scan_service_address,
+                scan::action::CANCEL_JOB,
+                &request,
+                Some(self.timeout),
+                true,
+            )
             .await?;
         Ok(())
     }
@@ -217,24 +234,28 @@ impl WsScanClient {
             &[("wscn", scan::NS)],
         );
 
-        let response = match self
+        let image_bytes = match self
             .soap
-            .send(scan_service_address, &request, Some(self.timeout), false)
+            .send_and_parse(
+                scan_service_address,
+                scan::action::RETRIEVE_IMAGE,
+                &request,
+                Some(self.timeout),
+                false,
+                |doc, attachments| {
+                    let resp_body = body_element(doc)?;
+                    let retrieve_resp = find_child(resp_body, scan::NS, "RetrieveImageResponse")
+                        .ok_or_else(|| anyhow::anyhow!("Missing RetrieveImageResponse element"))?;
+                    match find_child(retrieve_resp, scan::NS, "ScanData") {
+                        Some(node) => extract_binary_data(node, attachments),
+                        None => Ok(None),
+                    }
+                },
+            )
             .await
         {
-            Ok(resp) => resp,
+            Ok(bytes) => bytes,
             Err(err) => return classify_wsd_retrieve_error(err),
-        };
-        let doc = roxmltree::Document::parse(&response.envelope_xml)
-            .map_err(|e| RetrieveImageError::Other(e.into()))?;
-        let resp_body = body_element(&doc)?;
-        let retrieve_resp = find_child(resp_body, scan::NS, "RetrieveImageResponse")
-            .ok_or_else(|| anyhow::anyhow!("Missing RetrieveImageResponse element"))?;
-
-        let scan_data = find_child(retrieve_resp, scan::NS, "ScanData");
-        let image_bytes = match scan_data {
-            Some(node) => extract_binary_data(node, &response.attachments)?,
-            None => None,
         };
 
         let Some(bytes) = image_bytes.filter(|b| !b.is_empty()) else {
@@ -275,10 +296,17 @@ fn classify_wsd_retrieve_error(
     Err(RetrieveImageError::Other(err))
 }
 
+#[cfg(test)]
 pub(crate) fn parse_scanner_configuration(xml: &str) -> Result<Option<ScannerConfiguration>> {
     let doc = roxmltree::Document::parse(xml)
         .context("Failed to parse GetScannerElementsResponse XML")?;
-    let resp_body = body_element(&doc)?;
+    parse_scanner_configuration_doc(&doc)
+}
+
+fn parse_scanner_configuration_doc(
+    doc: &roxmltree::Document<'_>,
+) -> Result<Option<ScannerConfiguration>> {
+    let resp_body = body_element(doc)?;
     let Some(get_resp) = find_child(resp_body, scan::NS, "GetScannerElementsResponse") else {
         return Ok(None);
     };

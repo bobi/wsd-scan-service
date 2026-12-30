@@ -6,7 +6,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use tracing::trace;
 
 use super::mtom::{SoapMessageResponse, parse_soap_response};
-use super::{check_fault, create_response, header_action};
+use super::{check_fault, create_response};
 use crate::wsd::soap;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -32,13 +32,55 @@ impl SoapHttpClient {
     pub async fn send(
         &self,
         address: &str,
+        action: &str,
+        request_xml: &str,
+        timeout: Option<Duration>,
+        allow_empty_response: bool,
+    ) -> Result<SoapMessageResponse> {
+        let mut parsed = self
+            .send_raw(address, action, request_xml, timeout, allow_empty_response)
+            .await?;
+        let doc = roxmltree::Document::parse(&parsed.envelope_xml)
+            .context("Failed to parse SOAP response XML")?;
+        check_fault(&doc).map_err(|e| anyhow::Error::new(*e))?;
+        Ok(SoapMessageResponse {
+            envelope_xml: parsed.envelope_xml,
+            attachments: std::mem::take(&mut parsed.attachments),
+        })
+    }
+
+    /// Sends a SOAP 1.2 request, checks for SOAP Faults, and invokes `parse` on the single parsed
+    /// XML [`roxmltree::Document`] plus mutable MTOM attachments (avoiding redundant XML parses
+    /// and multi-MB attachment copies).
+    pub async fn send_and_parse<T>(
+        &self,
+        address: &str,
+        action: &str,
+        request_xml: &str,
+        timeout: Option<Duration>,
+        allow_empty_response: bool,
+        parse: impl FnOnce(&roxmltree::Document<'_>, &mut HashMap<String, Vec<u8>>) -> Result<T>,
+    ) -> Result<T> {
+        let mut parsed = self
+            .send_raw(address, action, request_xml, timeout, allow_empty_response)
+            .await?;
+        let doc = roxmltree::Document::parse(&parsed.envelope_xml)
+            .context("Failed to parse SOAP response XML")?;
+        check_fault(&doc).map_err(|e| anyhow::Error::new(*e))?;
+        parse(&doc, &mut parsed.attachments)
+    }
+
+    async fn send_raw(
+        &self,
+        address: &str,
+        action: &str,
         request_xml: &str,
         timeout: Option<Duration>,
         allow_empty_response: bool,
     ) -> Result<SoapMessageResponse> {
         trace!(address, xml = request_xml, "SOAP request");
 
-        let content_type_header = build_soap_content_type(request_xml);
+        let content_type_header = build_soap_content_type(action);
 
         let response = self
             .http
@@ -102,11 +144,11 @@ impl SoapHttpClient {
             "SOAP response"
         );
 
-        let doc = roxmltree::Document::parse(&parsed.envelope_xml)
-            .context("Failed to parse SOAP response XML")?;
-        check_fault(&doc).map_err(|e| anyhow::Error::new(*e))?;
-
         if !status.is_success() {
+            // Still check for a SOAP Fault body before returning a generic HTTP error.
+            if let Ok(doc) = roxmltree::Document::parse(&parsed.envelope_xml) {
+                check_fault(&doc).map_err(|e| anyhow::Error::new(*e))?;
+            }
             bail!(
                 "HTTP {} from {} (content-type: {:?}, expected {})",
                 status.as_u16(),
@@ -120,9 +162,8 @@ impl SoapHttpClient {
     }
 }
 
-fn build_soap_content_type(request_xml: &str) -> HeaderValue {
-    if let Ok(doc) = roxmltree::Document::parse(request_xml)
-        && let Some(action) = header_action(&doc)
+fn build_soap_content_type(action: &str) -> HeaderValue {
+    if !action.is_empty()
         && !action.contains('"')
         && !action.contains('\r')
         && !action.contains('\n')

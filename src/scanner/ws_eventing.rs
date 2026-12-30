@@ -42,79 +42,97 @@ impl WsEventingClient {
         );
 
         let sent_at = Utc::now();
-        let response = self.soap.send(scan_service_address, &request, None, false).await?;
-        let doc = roxmltree::Document::parse(&response.envelope_xml)?;
-        let body = body_element(&doc)?;
-        let sub_resp = find_child(body, eventing::NS, "SubscribeResponse")
-            .ok_or_else(|| anyhow::anyhow!("Missing SubscribeResponse element"))?;
+        self.soap
+            .send_and_parse(
+                scan_service_address,
+                eventing::ACTION_SUBSCRIBE,
+                &request,
+                None,
+                false,
+                |doc, _| {
+                    let body = body_element(doc)?;
+                    let sub_resp = find_child(body, eventing::NS, "SubscribeResponse")
+                        .ok_or_else(|| anyhow::anyhow!("Missing SubscribeResponse element"))?;
 
-        let manager = find_child(sub_resp, eventing::NS, "SubscriptionManager")
-            .ok_or_else(|| anyhow::anyhow!("SubscribeResponse is missing SubscriptionManager"))?;
+                    let manager = find_child(sub_resp, eventing::NS, "SubscriptionManager")
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("SubscribeResponse is missing SubscriptionManager")
+                        })?;
 
-        let manager_address = match child_text(manager, wsa::NS, "Address") {
-            Some(addr)
-                if url::Url::parse(&addr)
-                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) =>
-            {
-                addr
-            }
-            Some(invalid) => {
-                warn!(
-                    address = %invalid,
-                    fallback = %scan_service_address,
-                    "SubscribeResponse SubscriptionManager Address is not a valid HTTP(S) URL; falling back to scan service address"
-                );
-                scan_service_address.to_string()
-            }
-            None => scan_service_address.to_string(),
-        };
+                    let manager_address = match child_text(manager, wsa::NS, "Address") {
+                        Some(addr)
+                            if url::Url::parse(&addr).is_ok_and(|u| {
+                                matches!(u.scheme(), "http" | "https") && u.has_host()
+                            }) =>
+                        {
+                            addr
+                        }
+                        Some(invalid) => {
+                            warn!(
+                                address = %invalid,
+                                fallback = %scan_service_address,
+                                "SubscribeResponse SubscriptionManager Address is not a valid HTTP(S) URL; falling back to scan service address"
+                            );
+                            scan_service_address.to_string()
+                        }
+                        None => scan_service_address.to_string(),
+                    };
 
-        let reference_headers_xml = serialize_epr_reference_headers(manager);
-        let identifier = extract_wse_identifier(manager).unwrap_or_else(|| manager_address.clone());
+                    let reference_headers_xml = serialize_epr_reference_headers(manager);
+                    let identifier = extract_wse_identifier(manager)
+                        .unwrap_or_else(|| manager_address.clone());
 
-        let expires = match child_text(sub_resp, eventing::NS, "Expires") {
-            Some(raw) => parse_ws_expires(&raw, sent_at)?,
-            None => DateTime::<Utc>::MAX_UTC,
-        };
+                    let expires = match child_text(sub_resp, eventing::NS, "Expires") {
+                        Some(raw) => parse_ws_expires(&raw, sent_at)?,
+                        None => DateTime::<Utc>::MAX_UTC,
+                    };
 
-        let mut destination_tokens = HashMap::new();
-        if let Some(dest_responses) = find_child(sub_resp, scan::NS, "DestinationResponses") {
-            for dest in dest_responses
-                .children()
-                .filter(|n| n.is_element() && n.tag_name().name() == "DestinationResponse" && n.tag_name().namespace() == Some(scan::NS))
-            {
-                if let (Some(ctx), Some(tok)) = (
-                    child_text(dest, scan::NS, "ClientContext"),
-                    child_text(dest, scan::NS, "DestinationToken"),
-                ) {
-                    destination_tokens.insert(ctx, tok);
-                }
-            }
-        }
+                    let mut destination_tokens = HashMap::new();
+                    if let Some(dest_responses) =
+                        find_child(sub_resp, scan::NS, "DestinationResponses")
+                    {
+                        for dest in dest_responses.children().filter(|n| {
+                            n.is_element()
+                                && n.tag_name().name() == "DestinationResponse"
+                                && n.tag_name().namespace() == Some(scan::NS)
+                        }) {
+                            if let (Some(ctx), Some(tok)) = (
+                                child_text(dest, scan::NS, "ClientContext"),
+                                child_text(dest, scan::NS, "DestinationToken"),
+                            ) {
+                                destination_tokens.insert(ctx, tok);
+                            }
+                        }
+                    }
 
-        if event_type == SubscriptionEventType::ScanAvailableEvent {
-            if destination_tokens.is_empty() {
-                bail!("SubscribeResponse is missing DestinationResponses for ScanAvailableEvent");
-            }
-            for dest in destinations {
-                if !destination_tokens.contains_key(&dest.id) {
-                    warn!(
-                        client_context = %dest.id,
-                        display_name = %dest.display_name,
-                        "SubscribeResponse omitted DestinationToken for registered scan profile"
-                    );
-                }
-            }
-        }
+                    if event_type == SubscriptionEventType::ScanAvailableEvent {
+                        if destination_tokens.is_empty() {
+                            bail!(
+                                "SubscribeResponse is missing DestinationResponses for ScanAvailableEvent"
+                            );
+                        }
+                        for dest in destinations {
+                            if !destination_tokens.contains_key(&dest.id) {
+                                warn!(
+                                    client_context = %dest.id,
+                                    display_name = %dest.display_name,
+                                    "SubscribeResponse omitted DestinationToken for registered scan profile"
+                                );
+                            }
+                        }
+                    }
 
-        Ok(Subscription {
-            identifier,
-            client_identifier,
-            manager_address,
-            reference_headers_xml,
-            expires,
-            destination_tokens,
-        })
+                    Ok(Subscription {
+                        identifier,
+                        client_identifier,
+                        manager_address,
+                        reference_headers_xml,
+                        expires,
+                        destination_tokens,
+                    })
+                },
+            )
+            .await
     }
 
     pub async fn renew(&self, subscription: &Subscription) -> Result<DateTime<Utc>> {
@@ -131,19 +149,25 @@ impl WsEventingClient {
         );
 
         let sent_at = Utc::now();
-        let response = self
-            .soap
-            .send(&subscription.manager_address, &request, None, false)
-            .await?;
-        let doc = roxmltree::Document::parse(&response.envelope_xml)?;
-        let resp_body = body_element(&doc)?;
-        let expires_text = find_child(resp_body, eventing::NS, "RenewResponse")
-            .and_then(|r| child_text(r, eventing::NS, "Expires"));
+        self.soap
+            .send_and_parse(
+                &subscription.manager_address,
+                eventing::ACTION_RENEW,
+                &request,
+                None,
+                false,
+                |doc, _| {
+                    let resp_body = body_element(doc)?;
+                    let expires_text = find_child(resp_body, eventing::NS, "RenewResponse")
+                        .and_then(|r| child_text(r, eventing::NS, "Expires"));
 
-        match expires_text {
-            Some(raw) => parse_ws_expires(&raw, sent_at),
-            None => Ok(DateTime::<Utc>::MAX_UTC),
-        }
+                    match expires_text {
+                        Some(raw) => parse_ws_expires(&raw, sent_at),
+                        None => Ok(DateTime::<Utc>::MAX_UTC),
+                    }
+                },
+            )
+            .await
     }
 
     pub async fn unsubscribe(&self, subscription: &Subscription) -> Result<()> {
@@ -158,7 +182,13 @@ impl WsEventingClient {
         );
 
         self.soap
-            .send(&subscription.manager_address, &request, None, true)
+            .send(
+                &subscription.manager_address,
+                eventing::ACTION_UNSUBSCRIBE,
+                &request,
+                None,
+                true,
+            )
             .await?;
         Ok(())
     }

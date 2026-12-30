@@ -114,7 +114,7 @@ async fn soap_http_client_handles_fault_empty_and_http_errors() {
     let req = create_request("urn:test", &format!("http://{addr}/fault"), None, None, &[]);
 
     let err = client
-        .send(&format!("http://{addr}/fault"), &req, None, false)
+        .send(&format!("http://{addr}/fault"), "urn:test", &req, None, false)
         .await
         .unwrap_err();
     let fault = err
@@ -123,13 +123,13 @@ async fn soap_http_client_handles_fault_empty_and_http_errors() {
     assert_eq!(fault.reason.as_deref(), Some("Scanner busy"));
 
     let empty_resp = client
-        .send(&format!("http://{addr}/empty"), &req, None, true)
+        .send(&format!("http://{addr}/empty"), "urn:test", &req, None, true)
         .await
         .unwrap();
     assert!(empty_resp.envelope_xml.contains("Envelope"));
 
     let http_err = client
-        .send(&format!("http://{addr}/badgateway"), &req, None, false)
+        .send(&format!("http://{addr}/badgateway"), "urn:test", &req, None, false)
         .await
         .unwrap_err();
     assert!(http_err.to_string().contains("502"));

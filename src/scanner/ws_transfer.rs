@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use roxmltree::Node;
 use url::{Host, Url};
 
@@ -23,18 +23,35 @@ impl WsTransferClient {
         mex_address: &str,
     ) -> Result<ScanDeviceMetadata> {
         let request = create_request(transfer::ACTION_GET, device_id, None, None, &[]);
-        let response = self.soap.send(mex_address, &request, None, false).await?;
-        parse_metadata(&response.envelope_xml, device_id, Some(mex_address))
+        self.soap
+            .send_and_parse(
+                mex_address,
+                transfer::ACTION_GET,
+                &request,
+                None,
+                false,
+                |doc, _| parse_metadata_doc(doc, device_id, Some(mex_address)),
+            )
+            .await
     }
 }
 
+#[cfg(test)]
 fn parse_metadata(
     envelope_xml: &str,
     device_id: &str,
     mex_address: Option<&str>,
 ) -> Result<ScanDeviceMetadata> {
-    let doc = roxmltree::Document::parse(envelope_xml).context("Invalid WS-Transfer XML")?;
-    let body = body_element(&doc)?;
+    let doc = roxmltree::Document::parse(envelope_xml)?;
+    parse_metadata_doc(&doc, device_id, mex_address)
+}
+
+fn parse_metadata_doc(
+    doc: &roxmltree::Document<'_>,
+    device_id: &str,
+    mex_address: Option<&str>,
+) -> Result<ScanDeviceMetadata> {
+    let body = body_element(doc)?;
     let metadata = find_child(body, mex::NS, "Metadata")
         .ok_or_else(|| anyhow::anyhow!("Failed to parse metadata: Metadata element is missing"))?;
 
