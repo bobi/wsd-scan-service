@@ -1,0 +1,246 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanDeviceMetadata {
+    pub model_name: String,
+    pub serial_number: String,
+    pub scan_service_address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanDestination {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanTicket {
+    pub format: String,
+    pub quality: u32,
+    pub input_source: Option<String>,
+    pub content_type: String,
+    pub size_auto_detect: bool,
+    pub images_to_transfer: u32,
+    pub resolution: u32,
+    pub image_converter: Option<String>,
+}
+
+impl Default for ScanTicket {
+    fn default() -> Self {
+        Self {
+            format: "jfif".to_string(),
+            quality: 100,
+            input_source: None,
+            content_type: "Photo".to_string(),
+            size_auto_detect: true,
+            images_to_transfer: 0,
+            resolution: 300,
+            image_converter: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScannerConfiguration {
+    pub formats_supported: Vec<String>,
+    pub compression_quality_range: Option<(u32, u32)>,
+    pub content_types_supported: Vec<String>,
+    pub document_size_auto_detect_supported: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanJob {
+    pub job_id: u32,
+    pub job_token: String,
+    pub images_to_transfer: u32,
+    pub document_format: Option<String>,
+    pub image_converter: Option<String>,
+}
+
+/// Maps a WSD `FormatValue` (e.g. `jfif`, `exif`, `png`, `tiff-single-uncompressed`) to a file extension.
+pub fn format_to_extension(format: &str) -> &'static str {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "jfif" | "exif" | "jpeg" | "jpg" => "jpg",
+        "png" => "png",
+        "dib" | "bmp" => "bmp",
+        "xps" => "xps",
+        "jp2" | "jpx" => "jp2",
+        f if f.starts_with("tiff") => "tif",
+        f if f.starts_with("pdf") => "pdf",
+        _ => "jpg",
+    }
+}
+
+/// Picks a scan format supported by the scanner, honoring an explicit request when supported.
+pub fn select_preferred_format(requested: Option<&str>, supported: &[String]) -> String {
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if supported.is_empty() {
+            return req.to_string();
+        }
+        if let Some(exact) = supported.iter().find(|s| s.eq_ignore_ascii_case(req)) {
+            return exact.clone();
+        }
+    }
+
+    const PREFERRED: &[&str] = &[
+        "jfif",
+        "exif",
+        "png",
+        "tiff-single-uncompressed",
+        "tiff-single-jpeg-tn2",
+        "dib",
+    ];
+    for pref in PREFERRED {
+        if let Some(exact) = supported.iter().find(|s| s.eq_ignore_ascii_case(pref)) {
+            return exact.clone();
+        }
+    }
+
+    supported
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "jfif".to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubscriptionEventType {
+    ScanAvailableEvent,
+    ScannerElementsChangeEvent,
+    ScannerStatusSummaryEvent,
+    ScannerStatusConditionEvent,
+    ScannerStatusConditionClearedEvent,
+    JobStatusEvent,
+    JobEndStateEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscription {
+    /// Server-side display/correlation ID (from `wse:Identifier` if present, otherwise `manager_address`).
+    pub identifier: String,
+    /// Client-generated `wse:Identifier` sent in `NotifyTo`/`EndTo` ReferenceParameters for callback correlation.
+    pub client_identifier: String,
+    /// Target `<wse:SubscriptionManager>/<wsa:Address>` for `Renew` and `Unsubscribe`.
+    pub manager_address: String,
+    /// Serialized SOAP header blocks copied verbatim from `ReferenceProperties` and `ReferenceParameters`.
+    pub reference_headers_xml: String,
+    pub expires: DateTime<Utc>,
+    /// Key: ClientContext (profile ID), Value: DestinationToken
+    pub destination_tokens: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSequence {
+    pub instance_id: u32,
+    pub sequence_id: Option<String>,
+    pub message_number: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub device_id: String,
+    pub device_type: String,
+    pub mex_address: String,
+    pub scan_service_address: String,
+    pub model_name: String,
+    pub serial_number: String,
+    pub instance_id: u32,
+    pub last_message_numbers: HashMap<Option<String>, u32>,
+    pub metadata_version: u32,
+    pub subscriptions: HashMap<SubscriptionEventType, Subscription>,
+    /// Key: ClientContext (profile ID), Value: ScanTicket
+    pub scan_tickets: HashMap<String, ScanTicket>,
+    pub scan_destinations: Vec<ScanDestination>,
+}
+
+#[async_trait]
+pub trait ScannerBackend: Send + Sync {
+    async fn subscribe(
+        &self,
+        scan_service_address: &str,
+        event_type: SubscriptionEventType,
+        scan_destinations: &[ScanDestination],
+    ) -> Result<Subscription>;
+
+    async fn renew_subscription(&self, subscription: &Subscription) -> Result<DateTime<Utc>>;
+
+    async fn unsubscribe(&self, subscription: &Subscription) -> Result<()>;
+
+    async fn get_scan_device_metadata(
+        &self,
+        device_id: &str,
+        mex_address: &str,
+    ) -> Result<ScanDeviceMetadata>;
+
+    /// Queries `GetScannerElements(ScannerConfiguration)` if supported by the backend.
+    async fn get_scanner_configuration(
+        &self,
+        _scan_service_address: &str,
+    ) -> Result<Option<ScannerConfiguration>> {
+        Ok(None)
+    }
+
+    async fn create_scan_job(
+        &self,
+        scan_service_address: &str,
+        scan_identifier: &str,
+        destination_token: &str,
+        scan_ticket: &ScanTicket,
+    ) -> Result<ScanJob>;
+
+    async fn cancel_scan_job(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<()>;
+
+    /// Returns path to a temp file containing the raw image; caller owns and must delete it.
+    async fn retrieve_image(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<PathBuf>;
+
+    /// Runs optional post-processing/conversion on a retrieved raw image file.
+    /// Takes ownership of `input_path` and returns the resulting file path.
+    async fn convert_image(
+        &self,
+        input_path: PathBuf,
+        _converter_name: Option<&str>,
+    ) -> Result<PathBuf> {
+        Ok(input_path)
+    }
+}
+
+#[async_trait]
+pub trait DeviceHandler: Send + Sync {
+    async fn add_device(
+        &self,
+        device_id: String,
+        mex_addresses: Vec<String>,
+        device_type: String,
+        app_sequence: AppSequence,
+        metadata_version: u32,
+    ) -> Result<()>;
+
+    async fn remove_device(&self, device_id: String, app_sequence: AppSequence) -> Result<()>;
+}
+
+pub trait ScanJobStarter: Send + Sync {
+    fn start_new_job(
+        &self,
+        device_address: Option<String>,
+        client_subscription_id: Option<String>,
+        client_context: String,
+        scan_identifier: String,
+        input_source: Option<String>,
+    );
+}
+
+#[async_trait]
+pub trait SubscriptionEndHandler: Send + Sync {
+    async fn handle_subscription_end(
+        &self,
+        device_address: Option<String>,
+        client_subscription_id: Option<String>,
+        subscription_id: Option<String>,
+        status: Option<String>,
+        reason: Option<String>,
+    );
+}

@@ -1,10 +1,8 @@
 **/.git
-**/.vs
-**/bin
-**/obj
-**/out
+**/target
 .idea
 .github
 docs
 docker
+tmp
 **/.gitignore
