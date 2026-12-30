@@ -58,8 +58,8 @@ This is a Rust (`tokio` + `axum` + `reqwest` + `roxmltree`) implementation of th
 
 ### Docker Deployment Notes
 
-- Multi-stage build: `rust:1-alpine` -> `alpine:3.21` with `gphoto2`, `sane-backends`, `imagemagick`, `bash`
+- Multi-stage build: `rust:1-alpine` -> `alpine:3.25.1` with `gphoto2`, `sane-backends`, `imagemagick`, `bash`
 - Runs as non-root user `wsdscan` (UID 1000)
 - Requires **host networking** (`network_mode: host`) for WS-Discovery multicast to work
 - Scan output volume: `/app/scans`
-- CI publishes to `ghcr.io/bobi/wsdscanservice` on pushes to `main`/`master`
+- CI publishes to `ghcr.io/bobi/wsd-scan-service` on pushes to `main`/`master`

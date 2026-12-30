@@ -1,7 +1,7 @@
 ﻿services:
   wsd-scan-service:
     pull_policy: always
-    image: ghcr.io/bobi/wsdscanservice:latest
+    image: ghcr.io/bobi/wsd-scan-service:latest
     container_name: wsd-scan-service
     restart: unless-stopped
     network_mode: host
