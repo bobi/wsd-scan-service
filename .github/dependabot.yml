@@ -1,13 +1,10 @@
 version: 2
 updates:
-  - package-ecosystem: "nuget"
+  - package-ecosystem: "cargo"
     directory: "/"
     target-branch: "dev"
     schedule:
       interval: "weekly"
-    ignore:
-      - dependency-name: "System.ServiceModel.*"
-        update-types: [ "version-update:semver-major" ]
   - package-ecosystem: "docker"
     directory: "/docker"
     target-branch: "dev"

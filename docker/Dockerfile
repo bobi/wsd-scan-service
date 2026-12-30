@@ -1,11 +1,11 @@
-FROM mcr.microsoft.com/dotnet/sdk:11.0-alpine AS build
-ARG BUILD_CONFIGURATION=Release
+FROM rust:1-alpine AS build
+RUN apk add --no-cache musl-dev cmake make
 WORKDIR /src
-COPY . .
-RUN dotnet restore
-RUN dotnet publish -c $BUILD_CONFIGURATION -o /app/out /p:UseAppHost=false
+COPY Cargo.toml Cargo.lock* ./
+COPY src ./src
+RUN cargo build --release
 
-FROM mcr.microsoft.com/dotnet/aspnet:11.0-alpine
+FROM alpine:3.25.1
 ARG USER_ID=1000
 ARG GROUP_ID=1000
 ARG USER_NAME=wsdscan
@@ -22,8 +22,9 @@ RUN groupadd -g ${GROUP_ID} -o ${USER_NAME} && useradd -m -u ${USER_ID} -g ${GRO
 
 WORKDIR /app
 
-COPY --chown=${USER_ID}:${GROUP_ID} --from=build /app/out .
+COPY --chown=${USER_ID}:${GROUP_ID} --from=build /src/target/release/wsd-scan-service /app/wsd-scan-service
+COPY --chown=${USER_ID}:${GROUP_ID} scripts /app/scripts
 
 VOLUME ["/app/scans"]
 
-ENTRYPOINT ["sh", "-c", "umask 0002 && dotnet WsdScanService.Host.dll"]
+ENTRYPOINT ["sh", "-c", "umask 0002 && /app/wsd-scan-service"]
