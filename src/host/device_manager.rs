@@ -13,7 +13,7 @@ use crate::host::repository::DeviceRepository;
 use crate::models::{
     AppSequence, Device, DeviceHandler, ScanDestination, ScanDeviceMetadata, ScanTicket,
     ScannerBackend, ScannerConfiguration, Subscription, SubscriptionEndHandler,
-    SubscriptionEventType, select_preferred_format,
+    SubscriptionEventType, select_preferred_format, snap_resolution,
 };
 use crate::wsd::eventing;
 
@@ -131,6 +131,8 @@ impl DeviceManager {
                     formats = ?cfg.formats_supported,
                     quality_range = ?cfg.compression_quality_range,
                     auto_detect = ?cfg.document_size_auto_detect_supported,
+                    platen_dpi = ?cfg.platen_resolutions,
+                    adf_dpi = ?cfg.adf_resolutions,
                     "Fetched WSD ScannerConfiguration"
                 );
                 Some(cfg)
@@ -192,6 +194,7 @@ impl DeviceManager {
             last_message_numbers,
             metadata_version,
             subscriptions,
+            scanner_config,
             scan_tickets,
             scan_destinations: self.scan_destinations.clone(),
         };
@@ -310,6 +313,7 @@ impl DeviceManager {
         device.metadata_version = metadata_version;
         device.subscriptions = new_subscriptions;
         device.scan_tickets = build_scan_tickets(&self.config.profiles, scanner_config.as_ref());
+        device.scanner_config = scanner_config;
 
         self.repository.update(device);
         Ok(())
@@ -599,6 +603,22 @@ fn build_scan_tickets(
                     .clone()
                     .unwrap_or_else(|| default_ticket.format.clone()),
             };
+            let resolution = match scanner_config {
+                Some(cfg) => {
+                    let supported = cfg.resolutions_for_source(p.source.as_deref());
+                    let snapped = snap_resolution(p.resolution, supported);
+                    if snapped != p.resolution {
+                        debug!(
+                            profile = %p.name,
+                            requested = p.resolution,
+                            negotiated = snapped,
+                            "Adjusted profile resolution to scanner-supported DPI"
+                        );
+                    }
+                    snapped
+                }
+                None => p.resolution,
+            };
             (
                 p.id.clone(),
                 ScanTicket {
@@ -607,7 +627,7 @@ fn build_scan_tickets(
                     input_source: p.source.clone(),
                     content_type: negotiated_content_type.clone(),
                     size_auto_detect: negotiated_auto_detect,
-                    resolution: p.resolution,
+                    resolution,
                     image_converter: p.converter.clone(),
                     ..ScanTicket::default()
                 },
@@ -882,7 +902,8 @@ mod tests {
     #[tokio::test]
     async fn negotiates_scan_tickets_from_scanner_configuration() {
         let dir = tempdir().unwrap();
-        let cfg = sample_config(dir.path().to_string_lossy().into_owned());
+        let mut cfg = sample_config(dir.path().to_string_lossy().into_owned());
+        cfg.profiles[0].resolution = 600;
         let repo = Arc::new(DeviceRepository::new());
         let tracker = Arc::new(DeviceRemovalTracker::new(Duration::from_millis(40)));
         let fake = Arc::new(FakeScanner::new());
@@ -891,6 +912,8 @@ mod tests {
             compression_quality_range: Some((50, 50)),
             content_types_supported: vec!["Text".to_string(), "Photo".to_string()],
             document_size_auto_detect_supported: Some(false),
+            platen_resolutions: vec![150, 300],
+            adf_resolutions: vec![150, 300],
         });
         let manager = DeviceManager::new(
             cfg,
@@ -916,5 +939,6 @@ mod tests {
         assert_eq!(ticket.quality, 50);
         assert_eq!(ticket.content_type, "Photo");
         assert!(!ticket.size_auto_detect);
+        assert_eq!(ticket.resolution, 300);
     }
 }

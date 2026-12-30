@@ -204,6 +204,7 @@ pub(crate) mod test_support {
             last_message_numbers: HashMap::new(),
             metadata_version: 1,
             subscriptions: HashMap::new(),
+            scanner_config: None,
             scan_tickets: HashMap::new(),
             scan_destinations: vec![],
         }

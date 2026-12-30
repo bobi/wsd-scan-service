@@ -644,6 +644,20 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
                                              </wscn:ContentTypesSupported>
                                              <wscn:DocumentSizeAutoDetectSupported>false</wscn:DocumentSizeAutoDetectSupported>
                                            </wscn:DeviceSettings>
+                                           <wscn:Platen>
+                                             <wscn:PlatenResolutions>
+                                               <wscn:Widths><wscn:Width>150</wscn:Width><wscn:Width>300</wscn:Width></wscn:Widths>
+                                               <wscn:Heights><wscn:Height>150</wscn:Height><wscn:Height>300</wscn:Height></wscn:Heights>
+                                             </wscn:PlatenResolutions>
+                                           </wscn:Platen>
+                                           <wscn:ADF>
+                                             <wscn:ADFFront>
+                                               <wscn:ADFResolutions>
+                                                 <wscn:Widths><wscn:Width>150</wscn:Width><wscn:Width>300</wscn:Width></wscn:Widths>
+                                                 <wscn:Heights><wscn:Height>150</wscn:Height><wscn:Height>300</wscn:Height></wscn:Heights>
+                                               </wscn:ADFResolutions>
+                                             </wscn:ADFFront>
+                                           </wscn:ADF>
                                          </wscn:ScannerConfiguration>
                                        </wscn:ElementData>
                                      </wscn:ScannerElements>
@@ -744,8 +758,8 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
         out_dir.path().to_string_lossy().into_owned(),
         vec![ScanProfile {
             id: "p1".to_string(),
-            name: "Scan ADF 300".to_string(),
-            resolution: 300,
+            name: "Scan ADF 600".to_string(),
+            resolution: 600,
             source: Some("ADF".to_string()),
             format: None,
             converter: None,
@@ -895,6 +909,12 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
         Some("ADF")
     );
     assert!(find_child(doc_params, scan::NS, "InputSize").is_none());
+    let res_node = find_child(doc_params, scan::NS, "MediaSides")
+        .and_then(|ms| find_child(ms, scan::NS, "MediaFront"))
+        .and_then(|mf| find_child(mf, scan::NS, "Resolution"))
+        .unwrap();
+    assert_eq!(child_text(res_node, scan::NS, "Width").as_deref(), Some("300"));
+    assert_eq!(child_text(res_node, scan::NS, "Height").as_deref(), Some("300"));
     assert_eq!(cancel_calls.load(Ordering::Relaxed), 0);
 
     cancel.cancel();

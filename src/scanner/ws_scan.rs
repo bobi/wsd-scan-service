@@ -263,8 +263,26 @@ pub(crate) fn parse_scanner_configuration(xml: &str) -> Result<Option<ScannerCon
         let Some(cfg_node) = find_child(elem_data, scan::NS, "ScannerConfiguration") else {
             continue;
         };
+
+        let platen_resolutions = find_child(cfg_node, scan::NS, "Platen")
+            .and_then(|p| find_child(p, scan::NS, "PlatenResolutions"))
+            .map(parse_resolutions)
+            .unwrap_or_default();
+        let adf_resolutions = find_child(cfg_node, scan::NS, "ADF")
+            .and_then(|adf| {
+                find_child(adf, scan::NS, "ADFFront")
+                    .and_then(|front| find_child(front, scan::NS, "ADFResolutions"))
+                    .or_else(|| find_child(adf, scan::NS, "ADFResolutions"))
+            })
+            .map(parse_resolutions)
+            .unwrap_or_default();
+
         let Some(settings) = find_child(cfg_node, scan::NS, "DeviceSettings") else {
-            return Ok(Some(ScannerConfiguration::default()));
+            return Ok(Some(ScannerConfiguration {
+                platen_resolutions,
+                adf_resolutions,
+                ..ScannerConfiguration::default()
+            }));
         };
 
         let formats_supported: Vec<String> = find_child(settings, scan::NS, "FormatsSupported")
@@ -323,16 +341,56 @@ pub(crate) fn parse_scanner_configuration(xml: &str) -> Result<Option<ScannerCon
             compression_quality_range,
             content_types_supported,
             document_size_auto_detect_supported,
+            platen_resolutions,
+            adf_resolutions,
         }));
     }
 
     Ok(None)
 }
 
+fn parse_resolutions(res_node: roxmltree::Node<'_, '_>) -> Vec<u32> {
+    let parse_axis = |container: &str, item: &str| -> Vec<u32> {
+        find_child(res_node, scan::NS, container)
+            .map(|c| {
+                c.children()
+                    .filter(|n| {
+                        n.is_element()
+                            && n.tag_name().name() == item
+                            && n.tag_name().namespace() == Some(scan::NS)
+                    })
+                    .filter_map(|n| n.text().and_then(|t| t.trim().parse::<u32>().ok()))
+                    .filter(|&dpi| dpi > 0)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let widths = parse_axis("Widths", "Width");
+    let heights = parse_axis("Heights", "Height");
+
+    let mut supported = match (widths.is_empty(), heights.is_empty()) {
+        (false, false) => {
+            let common: Vec<u32> = widths
+                .iter()
+                .copied()
+                .filter(|w| heights.contains(w))
+                .collect();
+            if common.is_empty() { widths } else { common }
+        }
+        (false, true) => widths,
+        (true, false) => heights,
+        (true, true) => Vec::new(),
+    };
+    supported.sort_unstable();
+    supported.dedup();
+    supported
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::select_preferred_format;
+    use crate::models::{select_preferred_format, snap_resolution};
 
     #[test]
     fn parse_canon_scanner_configuration_extracts_formats_quality_and_auto_detect() {
@@ -358,6 +416,20 @@ mod tests {
                           </wscn:ContentTypesSupported>
                           <wscn:DocumentSizeAutoDetectSupported>false</wscn:DocumentSizeAutoDetectSupported>
                         </wscn:DeviceSettings>
+                        <wscn:Platen>
+                          <wscn:PlatenResolutions>
+                            <wscn:Widths><wscn:Width>300</wscn:Width><wscn:Width>150</wscn:Width></wscn:Widths>
+                            <wscn:Heights><wscn:Height>150</wscn:Height><wscn:Height>300</wscn:Height></wscn:Heights>
+                          </wscn:PlatenResolutions>
+                        </wscn:Platen>
+                        <wscn:ADF>
+                          <wscn:ADFFront>
+                            <wscn:ADFResolutions>
+                              <wscn:Widths><wscn:Width>150</wscn:Width><wscn:Width>300</wscn:Width></wscn:Widths>
+                              <wscn:Heights><wscn:Height>150</wscn:Height><wscn:Height>300</wscn:Height></wscn:Heights>
+                            </wscn:ADFResolutions>
+                          </wscn:ADFFront>
+                        </wscn:ADF>
                       </wscn:ScannerConfiguration>
                     </wscn:ElementData>
                   </wscn:ScannerElements>
@@ -371,6 +443,13 @@ mod tests {
         assert_eq!(cfg.compression_quality_range, Some((50, 50)));
         assert_eq!(cfg.content_types_supported, vec!["Text", "Photo"]);
         assert_eq!(cfg.document_size_auto_detect_supported, Some(false));
+        assert_eq!(cfg.platen_resolutions, vec![150, 300]);
+        assert_eq!(cfg.adf_resolutions, vec![150, 300]);
+        assert_eq!(snap_resolution(100, &cfg.platen_resolutions), 150);
+        assert_eq!(snap_resolution(200, &cfg.platen_resolutions), 300);
+        assert_eq!(snap_resolution(300, &cfg.platen_resolutions), 300);
+        assert_eq!(snap_resolution(600, &cfg.platen_resolutions), 300);
+        assert_eq!(snap_resolution(600, &[]), 600);
         assert_eq!(
             select_preferred_format(None, &cfg.formats_supported),
             "exif"

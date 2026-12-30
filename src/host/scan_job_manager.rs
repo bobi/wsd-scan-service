@@ -12,6 +12,7 @@ use crate::host::file_utils::move_to_unique_file;
 use crate::host::repository::DeviceRepository;
 use crate::models::{
     Device, ScanJob, ScanJobStarter, ScannerBackend, SubscriptionEventType, format_to_extension,
+    snap_resolution,
 };
 use crate::soap::SoapFaultError;
 use crate::wsd::scan;
@@ -322,6 +323,10 @@ impl ScanJobStarter for ScanJobManager {
             .unwrap_or_default();
         if let Some(src) = input_source {
             ticket.input_source = Some(src);
+            if let Some(cfg) = &device.scanner_config {
+                let supported = cfg.resolutions_for_source(ticket.input_source.as_deref());
+                ticket.resolution = snap_resolution(ticket.resolution, supported);
+            }
         }
         if ticket
             .input_source

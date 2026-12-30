@@ -51,6 +51,36 @@ pub struct ScannerConfiguration {
     pub compression_quality_range: Option<(u32, u32)>,
     pub content_types_supported: Vec<String>,
     pub document_size_auto_detect_supported: Option<bool>,
+    pub platen_resolutions: Vec<u32>,
+    pub adf_resolutions: Vec<u32>,
+}
+
+impl ScannerConfiguration {
+    /// Returns the supported square DPIs for the given input source (falling back to platen
+    /// resolutions when ADF resolutions are absent).
+    pub fn resolutions_for_source(&self, source: Option<&str>) -> &[u32] {
+        let is_adf = source.is_some_and(|s| {
+            s.eq_ignore_ascii_case("ADF") || s.eq_ignore_ascii_case("ADFDuplex")
+        });
+        if is_adf && !self.adf_resolutions.is_empty() {
+            &self.adf_resolutions
+        } else {
+            &self.platen_resolutions
+        }
+    }
+}
+
+/// Snaps `requested` DPI to the nearest scanner-supported value `>= requested`, or to the highest
+/// supported value when `requested` exceeds the scanner's maximum. Returns `requested` unchanged
+/// when `supported` is empty.
+pub fn snap_resolution(requested: u32, supported: &[u32]) -> u32 {
+    supported
+        .iter()
+        .copied()
+        .filter(|&dpi| dpi >= requested)
+        .min()
+        .or_else(|| supported.iter().copied().max())
+        .unwrap_or(requested)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +182,7 @@ pub struct Device {
     pub last_message_numbers: HashMap<Option<String>, u32>,
     pub metadata_version: u32,
     pub subscriptions: HashMap<SubscriptionEventType, Subscription>,
+    pub scanner_config: Option<ScannerConfiguration>,
     /// Key: ClientContext (profile ID), Value: ScanTicket
     pub scan_tickets: HashMap<String, ScanTicket>,
     pub scan_destinations: Vec<ScanDestination>,
