@@ -173,35 +173,11 @@ fn epr_priority(addr: &str, mex_url: Option<&Url>, prefer_ipv6: bool) -> (u8, u8
     let Ok(url) = Url::parse(addr) else {
         return (9, 9, 9);
     };
-    let scheme_rank = match url.scheme() {
-        "http" => 0,
-        "https" => 1,
-        _ => 2,
-    };
     let host_match_rank = match (mex_url.and_then(|m| m.host()), url.host()) {
         (Some(mh), Some(uh)) if mh == uh => 0,
         _ => 1,
     };
-    let family_rank = match url.host() {
-        Some(Host::Ipv4(_)) => {
-            if prefer_ipv6 {
-                1
-            } else {
-                0
-            }
-        }
-        Some(Host::Ipv6(v6)) => {
-            if v6.is_unicast_link_local() {
-                3
-            } else if prefer_ipv6 {
-                0
-            } else {
-                2
-            }
-        }
-        Some(Host::Domain(_)) => 1,
-        None => 4,
-    };
+    let (family_rank, scheme_rank) = crate::wsd::endpoint_url_rank(&url, prefer_ipv6);
     (host_match_rank, family_rank, scheme_rank)
 }
 

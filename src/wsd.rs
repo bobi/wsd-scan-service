@@ -131,3 +131,34 @@ pub mod discovery {
     pub const ACTION_RESOLVE_MATCHES: &str =
         "http://schemas.xmlsoap.org/ws/2005/04/discovery/ResolveMatches";
 }
+
+/// Ranks a WSD HTTP(S) endpoint URL by address family preference (`(family_rank, scheme_rank)`),
+/// preferring non-link-local IPv4 or IPv6 according to `prefer_ipv6`, and `http` over `https`.
+pub(crate) fn endpoint_url_rank(url: &url::Url, prefer_ipv6: bool) -> (u8, u8) {
+    let scheme_rank = match url.scheme() {
+        "http" => 0,
+        "https" => 1,
+        _ => 2,
+    };
+    let family_rank = match url.host() {
+        Some(url::Host::Ipv4(_)) => {
+            if prefer_ipv6 {
+                1
+            } else {
+                0
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if v6.is_unicast_link_local() {
+                3
+            } else if prefer_ipv6 {
+                0
+            } else {
+                2
+            }
+        }
+        Some(url::Host::Domain(_)) => 1,
+        None => 4,
+    };
+    (family_rank, scheme_rank)
+}
