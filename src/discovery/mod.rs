@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 use url::{Host, Url};
@@ -28,6 +29,7 @@ const UDP_MIN_DELAY_MS: u64 = 50;
 const UDP_MAX_DELAY_MS: u64 = 250;
 const UDP_UPPER_DELAY_MS: u64 = 450;
 const MATCH_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_DISCOVERY_EVENTS: usize = 32;
 
 /// Bounded FIFO duplicate detector matching WsdScanService.Discovery.Utils.DuplicateDetector.
 #[derive(Debug)]
@@ -588,14 +590,17 @@ pub async fn run_discovery(
         }
     });
 
-    // 2. Message processor task (RelatesTo/MATCH_TIMEOUT + dedup + non-blocking dispatch)
+    // 2. Message processor task (RelatesTo/MATCH_TIMEOUT + dedup + bounded non-blocking dispatch)
     let proc_cancel = cancel.clone();
     let proc_requests = Arc::clone(&active_requests);
     let proc_probe_socket = Arc::clone(&probe_socket);
     let prefer_ipv6 = config.ipv6;
     let processor_handle = tokio::spawn(async move {
         let mut dedup = DuplicateDetector::<String>::new(2048);
+        let event_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERY_EVENTS));
+        let mut event_tasks = JoinSet::new();
         loop {
+            while event_tasks.try_join_next().is_some() {}
             tokio::select! {
                 _ = proc_cancel.cancelled() => break,
                 maybe_msg = rx.recv() => {
@@ -627,11 +632,16 @@ pub async fn run_discovery(
                             }
                             trace!(%remote, action = %msg.action, xml = %String::from_utf8_lossy(&payload), "Received discovery message");
                             for event in msg.events {
+                                let Ok(permit) = Arc::clone(&event_permits).try_acquire_owned() else {
+                                    warn!(%remote, "Discovery event handler concurrency limit reached; dropping event");
+                                    continue;
+                                };
                                 let handler = Arc::clone(&device_handler);
                                 let resolve_socket = Arc::clone(&proc_probe_socket);
                                 let resolve_requests = Arc::clone(&proc_requests);
                                 let resolve_cancel = proc_cancel.clone();
-                                tokio::spawn(async move {
+                                event_tasks.spawn(async move {
+                                    let _permit = permit;
                                     let result = match event {
                                         DiscoveryEvent::AddDevice {
                                             device_id,
@@ -679,6 +689,8 @@ pub async fn run_discovery(
                 }
             }
         }
+        event_tasks.abort_all();
+        while event_tasks.join_next().await.is_some() {}
     });
 
     // 3. Periodic Probe publisher task (fresh MessageID per probe + DPWS/SOAP-over-UDP Appendix I retry)

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{AppConfig, ScanProfile};
@@ -23,7 +24,7 @@ pub struct DeviceManager {
     removal_tracker: Arc<DeviceRemovalTracker>,
     scanner: Arc<dyn WsdDeviceClient>,
     scan_destinations: Vec<ScanDestination>,
-    device_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    device_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     retry_delay: Duration,
 }
 
@@ -61,11 +62,13 @@ impl DeviceManager {
 
     fn device_lock(&self, device_id: &str) -> Arc<AsyncMutex<()>> {
         let mut guard = self.device_locks.lock().expect("device locks poisoned");
-        Arc::clone(
-            guard
-                .entry(device_id.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+        if let Some(existing) = guard.get(device_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        guard.insert(device_id.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     async fn fetch_metadata_from_any(
@@ -323,21 +326,17 @@ impl DeviceManager {
         self.removal_tracker.cancel_all();
         let devices = self.repository.list();
 
-        let futures: Vec<_> = devices
-            .into_iter()
-            .map(|device| {
-                let repo = Arc::clone(&self.repository);
-                let scanner = Arc::clone(&self.scanner);
-                async move {
-                    perform_device_removal(repo.as_ref(), scanner.as_ref(), device).await;
-                }
-            })
-            .collect();
+        let mut tasks = JoinSet::new();
+        for device in devices {
+            let repo = Arc::clone(&self.repository);
+            let scanner = Arc::clone(&self.scanner);
+            tasks.spawn(async move {
+                perform_device_removal(repo.as_ref(), scanner.as_ref(), device).await;
+            });
+        }
 
         if tokio::time::timeout(timeout, async move {
-            for fut in futures {
-                fut.await;
-            }
+            while tasks.join_next().await.is_some() {}
         })
         .await
         .is_err()
@@ -957,5 +956,28 @@ mod tests {
         assert_eq!(ticket.content_type, "Photo");
         assert!(!ticket.size_auto_detect);
         assert_eq!(ticket.resolution, 300);
+    }
+
+    #[test]
+    fn device_locks_reuses_live_lock_and_prunes_released_entries() {
+        let dir = tempdir().unwrap();
+        let cfg = sample_config(dir.path().to_string_lossy().into_owned());
+        let manager = DeviceManager::new(
+            cfg,
+            Arc::new(DeviceRepository::new()),
+            Arc::new(DeviceRemovalTracker::new(Duration::from_millis(40))),
+            Arc::new(FakeScanner::new()),
+        );
+
+        let l1 = manager.device_lock("dev-a");
+        let l1_again = manager.device_lock("dev-a");
+        assert!(Arc::ptr_eq(&l1, &l1_again));
+        drop(l1);
+        drop(l1_again);
+
+        let _l2 = manager.device_lock("dev-b");
+        let map = manager.device_locks.lock().unwrap();
+        assert!(!map.contains_key("dev-a"));
+        assert!(map.contains_key("dev-b"));
     }
 }

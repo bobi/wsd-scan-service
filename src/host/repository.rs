@@ -7,7 +7,7 @@ use crate::scanner::sane::extract_device_address;
 #[derive(Default)]
 struct Inner {
     by_id: HashMap<String, Device>,
-    by_address: HashMap<String, Device>,
+    id_by_address: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -22,9 +22,7 @@ impl DeviceRepository {
 
     pub fn add(&self, device: Device) {
         let mut guard = self.inner.write().expect("device repo lock poisoned");
-        let addr = extract_device_address(&device.mex_address);
-        guard.by_id.insert(device.device_id.clone(), device.clone());
-        guard.by_address.insert(addr, device);
+        do_update(&mut guard, device);
     }
 
     pub fn update(&self, device: Device) {
@@ -34,8 +32,8 @@ impl DeviceRepository {
 
     pub fn update_atomic(&self, device_id: &str, f: impl FnOnce(&Device) -> Device) {
         let mut guard = self.inner.write().expect("device repo lock poisoned");
-        if let Some(existing) = guard.by_id.get(device_id).cloned() {
-            let updated = f(&existing);
+        if let Some(existing) = guard.by_id.get(device_id) {
+            let updated = f(existing);
             do_update(&mut guard, updated);
         }
     }
@@ -48,7 +46,8 @@ impl DeviceRepository {
     pub fn get_by_host_address(&self, address: &str) -> Option<Device> {
         let key = extract_device_address(address);
         let guard = self.inner.read().expect("device repo lock poisoned");
-        guard.by_address.get(&key).cloned()
+        let id = guard.id_by_address.get(&key)?;
+        guard.by_id.get(id).cloned()
     }
 
     pub fn get_by_client_subscription_id(&self, client_sub_id: &str) -> Option<Device> {
@@ -68,16 +67,17 @@ impl DeviceRepository {
         let mut guard = self.inner.write().expect("device repo lock poisoned");
         let removed = guard.by_id.remove(device_id)?;
         let addr = extract_device_address(&removed.mex_address);
-        guard.by_address.remove(&addr);
+        if guard.id_by_address.get(&addr).is_some_and(|id| id == device_id) {
+            guard.id_by_address.remove(&addr);
+        }
         Some(removed)
     }
 
     pub fn remove_by_address(&self, address: &str) -> Option<Device> {
         let key = extract_device_address(address);
         let mut guard = self.inner.write().expect("device repo lock poisoned");
-        let removed = guard.by_address.remove(&key)?;
-        guard.by_id.remove(&removed.device_id);
-        Some(removed)
+        let device_id = guard.id_by_address.remove(&key)?;
+        guard.by_id.remove(&device_id)
     }
 
     pub fn list(&self) -> Vec<Device> {
@@ -93,14 +93,20 @@ fn do_update(guard: &mut Inner, device: Device) {
         .map(|old| extract_device_address(&old.mex_address));
 
     let new_addr = extract_device_address(&device.mex_address);
-    guard.by_id.insert(device.device_id.clone(), device.clone());
-    guard.by_address.insert(new_addr.clone(), device);
-
     if let Some(old_addr) = old_addr
         && old_addr != new_addr
+        && guard
+            .id_by_address
+            .get(&old_addr)
+            .is_some_and(|id| id == &device.device_id)
     {
-        guard.by_address.remove(&old_addr);
+        guard.id_by_address.remove(&old_addr);
     }
+
+    guard
+        .id_by_address
+        .insert(new_addr, device.device_id.clone());
+    guard.by_id.insert(device.device_id.clone(), device);
 }
 
 #[cfg(test)]

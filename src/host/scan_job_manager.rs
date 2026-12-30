@@ -1,11 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use chrono::Local;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+
+const MAX_CONCURRENT_JOB_STARTS: usize = 16;
+const POST_PROCESSOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::config::AppConfig;
 use crate::host::file_utils::{TempFileGuard, move_to_unique_file};
@@ -38,6 +42,7 @@ pub struct ScanJobManager {
     repository: Arc<DeviceRepository>,
     scanner: Arc<dyn ScanExecutor>,
     tx: mpsc::Sender<QueuedScanJob>,
+    start_permits: Arc<Semaphore>,
     cancel: CancellationToken,
 }
 
@@ -54,6 +59,7 @@ impl ScanJobManager {
             repository,
             scanner,
             tx,
+            start_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_JOB_STARTS)),
             cancel,
         });
         (manager, rx)
@@ -79,10 +85,16 @@ impl ScanJobManager {
             }
         }
 
-        // Close channel and let any already-retrieved pages finish converting and saving.
+        // Close channel and let any already-retrieved pages finish converting and saving,
+        // bounded by POST_PROCESSOR_DRAIN_TIMEOUT so a wedged converter cannot hang shutdown.
         drop(post_tx);
-        if let Err(err) = post_worker.await {
-            warn!(error = %err, "Image post-processor task panicked");
+        match tokio::time::timeout(POST_PROCESSOR_DRAIN_TIMEOUT, post_worker).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(error = %err, "Image post-processor task panicked"),
+            Err(_) => warn!(
+                timeout = ?POST_PROCESSOR_DRAIN_TIMEOUT,
+                "Timed out waiting for image post-processor to drain on shutdown"
+            ),
         }
         debug!("Scan job processor loop completed");
     }
@@ -318,11 +330,20 @@ impl ScanJobStarter for ScanJobManager {
             ticket.images_to_transfer = 0;
         }
 
+        let Ok(permit) = Arc::clone(&self.start_permits).try_acquire_owned() else {
+            warn!(
+                device_id = %device.device_id,
+                "Too many concurrent scan job start requests; dropping callback"
+            );
+            return;
+        };
+
         let scanner = Arc::clone(&self.scanner);
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             tokio::select! {
                 _ = cancel.cancelled() => (),
                 res = scanner.create_scan_job(&device.scan_service_address, &scan_identifier, &dest_token, &ticket) => {
@@ -363,10 +384,19 @@ impl DirectScanJobStarter for ScanJobManager {
         }
 
         let (done_tx, done_rx) = oneshot::channel();
+        let Ok(permit) = Arc::clone(&self.start_permits).try_acquire_owned() else {
+            warn!(
+                %device_id,
+                "Too many concurrent scan job start requests; dropping direct job"
+            );
+            return done_rx;
+        };
+
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             tokio::select! {
                 _ = cancel.cancelled() => (),
                 res = backend.create_scan_job(&device_address, "", "", &ticket) => {
