@@ -3,12 +3,21 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+#[cfg(windows)]
+use process_wrap::tokio::JobObject;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
-use tracing::{debug, error, info};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn};
 
 const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
+const GRACEFUL_TERM_TIMEOUT: Duration = Duration::from_secs(1);
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -52,8 +61,9 @@ pub(crate) fn replace_named_parameters(template: &str, parameters: &HashMap<&str
     out
 }
 
-/// Runs an external process, logging stdout and stderr (at `debug!` on success, `error!` on
-/// failure/timeout), and killing it on timeout.
+/// Runs an external process inside a process group (Unix) or Job Object (Windows) via
+/// `process-wrap`, logging stdout and stderr (`debug!` on success, `error!` on failure/timeout),
+/// and terminating the entire process tree on timeout without hanging on stuck pipes.
 pub async fn run_process(
     program: &str,
     args: &[String],
@@ -63,19 +73,26 @@ pub async fn run_process(
 ) -> Result<(), ProcessError> {
     debug!(name, program, args = %args.join(" "), "Running external process");
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(working_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let mut cmd = CommandWrap::with_new(program, |command| {
+        command
+            .args(args)
+            .current_dir(working_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    });
+    cmd.wrap(KillOnDrop);
+    #[cfg(unix)]
+    cmd.wrap(ProcessGroup::leader());
+    #[cfg(windows)]
+    cmd.wrap(JobObject);
 
     let mut child = cmd.spawn().map_err(|source| ProcessError::Spawn {
         name: name.to_string(),
         source,
     })?;
+    let pid = child.id();
 
-    let stdout_task = child.stdout.take().map(|stdout| {
+    let stdout_task = child.stdout().take().map(|stdout| {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -84,7 +101,7 @@ pub async fn run_process(
         })
     });
 
-    let stderr_task = child.stderr.take().map(|stderr| {
+    let stderr_task = child.stderr().take().map(|stderr| {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             let mut captured = Vec::new();
@@ -105,20 +122,19 @@ pub async fn run_process(
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(source)) => {
+            abort_pipe_task(stdout_task);
+            abort_pipe_task(stderr_task);
             return Err(ProcessError::Spawn {
                 name: name.to_string(),
                 source,
             });
         }
         Err(_) => {
-            error!(name, ?timeout, "Process timed out, killing");
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(t) = stdout_task {
-                let _ = t.await;
-            }
-            if let Some(t) = stderr_task
-                && let Ok((stderr_lines, truncated)) = t.await
+            error!(name, ?pid, ?timeout, "Process timed out, killing");
+            kill_process_tree(child.as_mut(), pid, name).await;
+            let _ = drain_pipe_task(stdout_task, name, "stdout").await;
+            if let Some((stderr_lines, truncated)) =
+                drain_pipe_task(stderr_task, name, "stderr").await
             {
                 log_stderr(name, &stderr_lines, truncated, false);
             }
@@ -129,15 +145,10 @@ pub async fn run_process(
         }
     };
 
-    if let Some(t) = stdout_task {
-        let _ = t.await;
-    }
-    let stderr_output = match stderr_task {
-        Some(t) => t.await.ok(),
-        None => None,
-    };
+    let _ = drain_pipe_task(stdout_task, name, "stdout").await;
+    let stderr_output = drain_pipe_task(stderr_task, name, "stderr").await;
 
-    debug!(name, ?status, "Process exited");
+    debug!(name, ?pid, ?status, "Process exited");
 
     if let Some((stderr_lines, truncated)) = stderr_output {
         log_stderr(name, &stderr_lines, truncated, status.success());
@@ -154,6 +165,65 @@ pub async fn run_process(
         Err(ProcessError::Terminated {
             name: name.to_string(),
         })
+    }
+}
+
+async fn kill_process_tree(child: &mut dyn ChildWrapper, pid: Option<u32>, name: &str) {
+    // On Unix, give the process group a brief SIGTERM grace window (e.g. so scanimage can abort
+    // cleanly with the scanner) before escalating to SIGKILL via `start_kill()`.
+    #[cfg(unix)]
+    {
+        const SIGTERM: i32 = 15;
+        if child.signal(SIGTERM).is_ok()
+            && tokio::time::timeout(GRACEFUL_TERM_TIMEOUT, child.wait())
+                .await
+                .is_ok()
+        {
+            return;
+        }
+    }
+
+    if let Err(err) = child.start_kill() {
+        debug!(name, ?pid, error = %err, "Failed to kill process group/tree");
+    }
+
+    if tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait())
+        .await
+        .is_err()
+    {
+        warn!(
+            name,
+            ?pid,
+            wait_timeout = ?KILL_WAIT_TIMEOUT,
+            "Killed process did not exit within grace period; continuing without blocking"
+        );
+    }
+}
+
+async fn drain_pipe_task<T>(
+    task: Option<JoinHandle<T>>,
+    name: &str,
+    stream: &str,
+) -> Option<T> {
+    let mut handle = task?;
+    match tokio::time::timeout(PIPE_DRAIN_TIMEOUT, &mut handle).await {
+        Ok(Ok(val)) => Some(val),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            warn!(
+                name,
+                stream,
+                "Timed out draining process pipe; aborting reader task"
+            );
+            handle.abort();
+            None
+        }
+    }
+}
+
+fn abort_pipe_task<T>(task: Option<JoinHandle<T>>) {
+    if let Some(handle) = task {
+        handle.abort();
     }
 }
 
