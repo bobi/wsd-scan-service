@@ -24,6 +24,7 @@ use wsd_scan::{
 pub struct QueuedScanJob {
     scan_service_address: String,
     scan_job: ScanJob,
+    is_adf: bool,
     backend: Arc<dyn ScanExecutor>,
     completion_tx: Option<oneshot::Sender<()>>,
 }
@@ -153,7 +154,7 @@ impl ScanJobManager {
         post_tx: &mpsc::Sender<PostProcessItem>,
     ) -> std::result::Result<u32, RetrieveImageError> {
         let target_count = queued.scan_job.images_to_transfer;
-        let is_multipage = target_count != 1;
+        let is_multipage = queued.is_adf || target_count > 1;
         let job_timestamp = Local::now().format("%Y-%m-%d_%H%M%S").to_string();
         let mut retrieved: u32 = 0;
 
@@ -366,7 +367,8 @@ impl ScanJobStarter for ScanJobManager {
                 ticket.resolution = snap_resolution(ticket.resolution, supported);
             }
         }
-        if ticket.input_source.as_ref().is_some_and(InputSource::is_adf) {
+        let is_adf = ticket.input_source.as_ref().is_some_and(InputSource::is_adf);
+        if is_adf {
             ticket.images_to_transfer = 0;
         }
 
@@ -405,6 +407,7 @@ impl ScanJobStarter for ScanJobManager {
                             let queued = QueuedScanJob {
                                 scan_service_address: device.scan_service_address,
                                 scan_job,
+                                is_adf,
                                 backend: scanner,
                                 completion_tx: None,
                             };
@@ -430,7 +433,8 @@ impl DirectScanJobStarter for ScanJobManager {
         mut ticket: ScanTicket,
         backend: Arc<dyn ScanExecutor>,
     ) -> oneshot::Receiver<()> {
-        if ticket.input_source.as_ref().is_some_and(InputSource::is_adf) {
+        let is_adf = ticket.input_source.as_ref().is_some_and(InputSource::is_adf);
+        if is_adf {
             ticket.images_to_transfer = 0;
         }
 
@@ -457,6 +461,7 @@ impl DirectScanJobStarter for ScanJobManager {
                             let queued = QueuedScanJob {
                                 scan_service_address: device_address,
                                 scan_job,
+                                is_adf,
                                 backend,
                                 completion_tx: Some(done_tx),
                             };
@@ -729,6 +734,9 @@ mod tests {
         let repo = Arc::new(DeviceRepository::new());
         let wsd_fake = Arc::new(FakeScanner::new());
         let sane_fake = Arc::new(FakeScanner::new());
+        // Simulate WSD/SANE returning ImagesToTransfer=0 for a non-ADF single-page scan
+        sane_fake.images_per_job.store(0, Ordering::Relaxed);
+        *sane_fake.fault_after_images.lock().unwrap() = Some((1, FakeRetrieveFault::NoMoreImages));
 
         let mut dev = sample_device("dev-1", "http://192.168.1.50:80/mex");
         let mut tokens = HashMap::new();
@@ -797,6 +805,21 @@ mod tests {
 
         cancel.cancel();
         let _ = proc_task.await;
+
+        let files: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2, "got {files:?}");
+        // Non-ADF job with images_to_transfer=0 must NOT get _001; ADF job MUST get _001
+        assert!(
+            files.iter().any(|f| !f.contains("_001") && f.ends_with(".jpg")),
+            "expected non-ADF file without _001, got {files:?}"
+        );
+        assert!(
+            files.iter().any(|f| f.ends_with("_001.jpg")),
+            "expected ADF file with _001, got {files:?}"
+        );
     }
 
     #[tokio::test]
