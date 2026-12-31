@@ -34,7 +34,7 @@ struct PostProcessItem {
     raw_path: PathBuf,
     converter_name: Option<String>,
     default_ext: String,
-    timestamp: String,
+    base_name: String,
     backend: Arc<dyn ScanExecutor>,
 }
 
@@ -153,6 +153,7 @@ impl ScanJobManager {
         post_tx: &mpsc::Sender<PostProcessItem>,
     ) -> std::result::Result<u32, RetrieveImageError> {
         let target_count = queued.scan_job.images_to_transfer;
+        let is_multipage = target_count != 1;
         let job_timestamp = Local::now().format("%Y-%m-%d_%H%M%S").to_string();
         let mut retrieved: u32 = 0;
 
@@ -202,13 +203,18 @@ impl ScanJobManager {
                 .map(format_to_extension)
                 .unwrap_or("jpg")
                 .to_string();
+            let base_name = if is_multipage {
+                format!("{job_timestamp}_{retrieved:03}")
+            } else {
+                job_timestamp.clone()
+            };
             let item = PostProcessItem {
                 job_id: queued.scan_job.job_id,
                 page_num: retrieved,
                 raw_path: image_guard.into_path(),
                 converter_name: queued.scan_job.image_converter.clone(),
                 default_ext,
-                timestamp: job_timestamp.clone(),
+                base_name,
                 backend: Arc::clone(&queued.backend),
             };
 
@@ -269,7 +275,7 @@ async fn run_post_processor(
             .and_then(|e| e.to_str())
             .filter(|e| !e.is_empty())
             .unwrap_or(item.default_ext.as_str());
-        let target = output_dir.join(format!("{}.{ext}", item.timestamp));
+        let target = output_dir.join(format!("{}.{ext}", item.base_name));
         let src = converted_guard.path().to_path_buf();
 
         let move_res = tokio::task::spawn_blocking(move || move_to_unique_file(&src, &target)).await;
@@ -609,7 +615,14 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let mut adf_files: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        adf_files.sort();
+        assert_eq!(adf_files.len(), 2);
+        assert!(adf_files[0].ends_with("_001.jpg"), "got {:?}", adf_files);
+        assert!(adf_files[1].ends_with("_002.png"), "got {:?}", adf_files);
         assert_eq!(fake.created_tickets.lock().unwrap()[0].images_to_transfer, 0);
         assert!(fake.cancelled.lock().unwrap().is_empty());
 
