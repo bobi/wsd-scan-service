@@ -1,17 +1,29 @@
 # WsdScanService
 
-A lightweight Rust implementation of a **WSD (Web Services for Devices) Scan Service** client/receiver. It discovers WSD-capable scanners on the local network via WS-Discovery, registers scan profiles on the scanner panel via WS-Eventing, receives push scan requests over SOAP 1.2 / HTTP, retrieves images via WSD Scan (MTOM/XOP) or SANE (`scanimage`), and optionally runs image post-processing converters (e.g. ImageMagick / `scripts/autocrop.sh`).
+A lightweight Rust implementation of a **WSD (Web Services for Devices) Scan Service** client/receiver. It discovers WSD-capable scanners on the local network via WS-Discovery, registers scan profiles on the scanner panel via WS-Eventing, receives push scan requests over SOAP 1.2 / HTTP (or Canon MFNP UDP push-scan), retrieves images via WSD Scan (MTOM/XOP) or SANE (`scanimage`), and optionally runs image post-processing converters (e.g. ImageMagick / `scripts/autocrop.sh`).
+
+## Workspace Structure
+
+The repository is organized as a 4-crate Cargo workspace:
+
+- `crates/wsd-scan` — WSD Scan client library (SOAP 1.2, MTOM/XOP, WS-Transfer, WS-Eventing, WSD Scan with in-memory & file image retrieval, plus optional `discovery` and `callback` features).
+- `crates/canon-mfnp` — Canon MFNP (UDP `8610`) push-scan client library (binary codec, registration, button polling, ACK, active-scan keepalive).
+- `crates/sane-scan` — SANE `scanimage` wrapper (flatbed & ADF batch scanning) and cross-platform `process-wrap` runner with RAII temp guards.
+- `crates/wsd-scan-service` — Daemon binary wiring config, host device/job/subscription managers, image converters, and the client crates.
 
 ## Building & Running
 
 ### Local Development
 
 ```bash
-# Build
-cargo build
+# Build entire workspace
+cargo build --workspace
 
-# Run tests
-cargo test
+# Build release daemon binary
+cargo build --release -p wsd-scan-service
+
+# Run all workspace tests
+cargo test --workspace
 
 # Run with a config file
 RUST_LOG=info,wsd_scan_service=debug cargo run -- --config docker/config.toml

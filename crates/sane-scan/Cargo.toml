@@ -1,0 +1,20 @@
+[package]
+name = "sane-scan"
+version.workspace = true
+edition.workspace = true
+description = "SANE scanimage wrapper and cross-platform process runner with process-tree timeout cleanup"
+
+[dependencies]
+anyhow.workspace = true
+process-wrap.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+wsd-scan = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true }

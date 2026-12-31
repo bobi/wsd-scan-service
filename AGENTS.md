@@ -5,20 +5,23 @@ This file provides guidance to AI coding agents when working with code in this r
 ## Build & Run
 
 ```bash
-# Build
-cargo build
+# Build workspace
+cargo build --workspace
 
-# Release build
-cargo build --release
+# Release build (daemon binary)
+cargo build --release -p wsd-scan-service
 
-# Test
-cargo test
+# Test entire workspace
+cargo test --workspace
+
+# Test wsd-scan without optional features
+cargo test -p wsd-scan --no-default-features
 
 # Lint
-cargo clippy --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 
 # Run locally (development)
-RUST_LOG=info,wsd_scan_service=debug cargo run
+RUST_LOG=info,wsd_scan_service=debug,wsd_scan=debug,canon_mfnp=debug,sane_scan=debug cargo run
 
 # Docker build
 docker build -t wsdscanservice -f docker/Dockerfile .
@@ -30,25 +33,20 @@ docker-compose up
 docker-compose -f docker/docker-compose-local.yaml up
 ```
 
-Unit tests live inline in `#[cfg(test)] mod tests` within `src/`; integration tests live in `tests/`.
+Unit tests live inline in `#[cfg(test)] mod tests` within each crate's `src/`; integration tests live in each crate's `tests/`.
 
 ## Architecture
 
-This is a Rust (`tokio` + `axum` + `reqwest` + `roxmltree`) implementation of the **WSD (Web Services for Devices) Scan Service** protocol — it makes scanners discoverable and operable over the network via WS-Discovery and SOAP 1.2 / MTOM over HTTP.
+This is a 4-crate Rust Cargo workspace (`tokio` + `axum` + `reqwest` + `roxmltree`) implementing the **WSD (Web Services for Devices) Scan Service** protocol, optional **Canon MFNP** UDP push-scan, and **SANE (`scanimage`)** scanning.
 
-### Module Responsibilities
+### Workspace Crates
 
-| Module | Role |
+| Crate | Role |
 |---|---|
-| **`src/main.rs`** | Entry point; loads config, wires services, handles graceful `SIGINT`/`SIGTERM` shutdown |
-| **`src/config.rs`** | Layered config via `clap` + `figment` (`config.toml` → `WSD_*` env → CLI flags), validation, host IP resolution |
-| **`src/models.rs`** | Shared domain structs (`Device`, `InputSource`, `ScanTicket`, `ScanJob`, `Subscription`) and traits (`WsdDeviceClient`, `ScanExecutor`, `DeviceHandler`, `ScanJobStarter`, `DirectScanJobStarter`) |
-| **`src/wsd.rs`** | Centralized WSD/SOAP/WS-Discovery protocol namespaces, actions, and multicast constants |
-| **`src/soap/`** | SOAP 1.2 + WS-Addressing (August 2004) envelopes, `SoapHttpClient`, and `multipart/related` MTOM/XOP parser |
-| **`src/discovery/`** | WS-Discovery over UDP multicast (`239.255.255.250:3702` / `[ff02::c]:3702`), deduplication, Probe publisher, Hello/Bye/ProbeMatches/ResolveMatches parsing |
-| **`src/mfnp/`** | Optional Canon MFNP UDP (`8610`) push-scan client: discovery, registration, button polling, ACK, keepalive, and profile-to-button mapping |
-| **`src/scanner/`** | WS-Transfer, WS-Eventing, WSD Scan, `axum` HTTP callback endpoint, SANE `scanimage` wrapper, `ImageConverterService`, and `ProcessRunner` |
-| **`src/host/`** | `DeviceRepository`, `DeviceRemovalTracker`, `DeviceManager`, `SubscriptionRenewService`, `ScanJobManager`, and `file_utils` |
+| **`crates/wsd-scan`** | Reusable WSD client library: `WsdClient` facade, shared domain types (`types.rs`), protocol constants (`wsd.rs`), SOAP 1.2 / WS-Addressing / MTOM (`soap/`), WS-Transfer (`transfer.rs`), WS-Eventing (`eventing/`), WSD Scan (`scan.rs` with in-memory `retrieve_image_bytes` and file-based `retrieve_image_to_file`/`retrieve_image_to_temp`), optional WS-Discovery (`discovery/`, feature `discovery`), and optional `axum` HTTP callback router (`callback.rs`, feature `callback`) |
+| **`crates/canon-mfnp`** | Reusable Canon MFNP UDP (`8610`) push-scan client library: binary packet codec (`protocol.rs`), discovery, registration, button polling, ACK, active-scan keepalive, and `ButtonEventHandler` callback interface (`lib.rs`) |
+| **`crates/sane-scan`** | Reusable SANE `scanimage` wrapper (`scanner.rs` with `SaneOptions`, single & batch ADF scanning, expiration loop), cross-platform `process-wrap` process runner (`process.rs`), and RAII temp file/dir guards (`temp_guard.rs`) |
+| **`crates/wsd-scan-service`** | Daemon binary wiring the libraries together: CLI & layered config (`config.rs`), `ImageConverterService` (`converter.rs`), `WsScanner` & `SaneScannerBackend` (`backend.rs`), Canon MFNP button-to-profile mapping (`mfnp_mapping.rs`), and host managers (`host/`: `DeviceRepository`, `DeviceRemovalTracker`, `DeviceManager`, `SubscriptionRenewService`, `ScanJobManager`, `file_utils`) |
 
 ### Key Design Patterns
 
