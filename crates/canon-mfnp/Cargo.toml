@@ -1,0 +1,15 @@
+[package]
+name = "canon-mfnp"
+version.workspace = true
+edition.workspace = true
+description = "Canon MFNP (UDP 8610) push-scan button polling client library"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -2,8 +2,8 @@ FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev cmake make
 WORKDIR /src
 COPY Cargo.toml Cargo.lock* ./
-COPY src ./src
-RUN cargo build --release
+COPY crates ./crates
+RUN cargo build --release -p wsd-scan-service
 
 FROM alpine:3.25.1
 ARG USER_ID=1000

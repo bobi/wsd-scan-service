@@ -1,0 +1,28 @@
+[package]
+name = "wsd-scan-service"
+version.workspace = true
+edition.workspace = true
+description = "WSD (Web Services for Devices) Scan Service daemon in Rust"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+canon-mfnp.workspace = true
+chrono.workspace = true
+clap.workspace = true
+figment.workspace = true
+sane-scan.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+wsd-scan = { workspace = true, default-features = true }
+
+[dev-dependencies]
+reqwest.workspace = true
+roxmltree.workspace = true
+tempfile.workspace = true

@@ -213,6 +213,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "canon-mfnp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1325,6 +1336,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "sane-scan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "process-wrap",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "wsd-scan",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2309,7 +2336,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
-name = "wsd-scan-service"
+name = "wsd-scan"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2317,22 +2344,41 @@ dependencies = [
  "axum",
  "base64",
  "chrono",
- "clap",
- "figment",
- "process-wrap",
  "reqwest",
  "roxmltree",
- "serde",
  "socket2",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "wsd-scan-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "canon-mfnp",
+ "chrono",
+ "clap",
+ "figment",
+ "reqwest",
+ "roxmltree",
+ "sane-scan",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
- "url",
  "uuid",
+ "wsd-scan",
 ]
 
 [[package]]
