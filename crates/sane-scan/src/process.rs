@@ -88,6 +88,21 @@ pub async fn run_process(
     name: &str,
     timeout: Duration,
 ) -> Result<(), ProcessError> {
+    run_process_with_expected_exits(program, args, working_dir, name, timeout, &[]).await
+}
+
+/// Same as [`run_process`], but logs stderr at `debug!` instead of `error!` when the process
+/// exits with one of `expected_exit_codes` (e.g. `SANE_STATUS_NO_DOCS` = 7 or retried
+/// `SANE_STATUS_DEVICE_BUSY` = 3). The non-zero exit code is still returned as
+/// [`ProcessError::NonZeroExit`].
+pub(crate) async fn run_process_with_expected_exits(
+    program: &str,
+    args: &[String],
+    working_dir: &Path,
+    name: &str,
+    timeout: Duration,
+    expected_exit_codes: &[i32],
+) -> Result<(), ProcessError> {
     debug!(name, program, args = %args.join(" "), "Running external process");
 
     let mut cmd = CommandWrap::with_new(program, |command| {
@@ -167,8 +182,10 @@ pub async fn run_process(
 
     debug!(name, ?pid, ?status, "Process exited");
 
+    let log_as_debug =
+        status.success() || status.code().is_some_and(|c| expected_exit_codes.contains(&c));
     if let Some((stderr_lines, truncated)) = stderr_output {
-        log_stderr(name, &stderr_lines, truncated, status.success());
+        log_stderr(name, &stderr_lines, truncated, log_as_debug);
     }
 
     if status.success() {

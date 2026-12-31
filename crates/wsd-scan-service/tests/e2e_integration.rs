@@ -31,8 +31,8 @@ use wsd_scan_service::backend::{
     DirectScanJobStarter, SaneScannerBackend, ScanExecutor, WsScanner,
 };
 use wsd_scan_service::config::{
-    AppConfig, ConverterConfig, DiscoveryConfig, MfnpClientConfig, MfnpConfig, SaneConfig,
-    ScanProfile, WsdConfig,
+    AppConfig, ConverterConfig, DiscoveryConfig, MenuMode, MfnpClientConfig, MfnpConfig,
+    ScanBackend, SaneConfig, ScanProfile, WsdConfig,
 };
 use wsd_scan_service::converter::ImageConverterService;
 use wsd_scan_service::host::device_manager::DeviceManager;
@@ -143,13 +143,14 @@ fn test_app_config(ip: &str, port: u16, output_dir: String, profiles: Vec<ScanPr
         port,
         output_dir,
         endpoint: "/wsd/scan".to_string(),
+        menu: MenuMode::Wsd,
+        backend: ScanBackend::Wsd,
         subscription_ttl: 300,
         removal_grace_ms: 100,
         renew_check_interval: 1,
         renew_threshold: 60,
         sane: None,
         wsd: Some(WsdConfig {
-            enabled: true,
             timeout: 30,
             converters: HashMap::new(),
         }),
@@ -372,15 +373,15 @@ async fn e2e_canon_adf_scan_negotiates_config_and_retrieves_mtom_pages() {
             mode: None,
             format: None,
             converter: None,
+            backend: None,
         }],
     );
 
     let cfg = Arc::new(cfg);
     let cancel = CancellationToken::new();
     let wsd = WsdClient::new(cfg.eventing_config(), cfg.wsd_timeout()).unwrap();
-    let sane = Arc::new(SaneScanner::new(None));
     let converter = ImageConverterService::from_current_dir();
-    let scanner = Arc::new(WsScanner::new(wsd, sane, converter, cfg.clone()));
+    let scanner = Arc::new(WsScanner::new(wsd, converter, cfg.clone()));
 
     let repo = Arc::new(DeviceRepository::new());
     let removal_tracker = Arc::new(DeviceRemovalTracker::new(Duration::from_millis(100)));
@@ -620,6 +621,7 @@ async fn callback_http_server_enforces_soap12_faults_and_handles_subscription_en
             mode: None,
             format: None,
             converter: None,
+            backend: None,
         }],
     );
 
@@ -628,7 +630,6 @@ async fn callback_http_server_enforces_soap12_faults_and_handles_subscription_en
     let wsd = WsdClient::new(cfg.eventing_config(), cfg.wsd_timeout()).unwrap();
     let scanner = Arc::new(WsScanner::new(
         wsd,
-        Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
         cfg.clone(),
     ));
@@ -1013,6 +1014,7 @@ async fn subscription_renew_http_preserves_epr_recovers_on_unable_to_renew_and_h
             mode: None,
             format: None,
             converter: None,
+            backend: None,
         }],
     );
 
@@ -1020,7 +1022,6 @@ async fn subscription_renew_http_preserves_epr_recovers_on_unable_to_renew_and_h
     let wsd = WsdClient::new(cfg.eventing_config(), cfg.wsd_timeout()).unwrap();
     let scanner = Arc::new(WsScanner::new(
         wsd,
-        Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
         cfg.clone(),
     ));
@@ -1234,6 +1235,7 @@ async fn multi_xaddr_fallback_png_format_negotiation_and_get_elements_fault_tole
             mode: None,
             format: None,
             converter: None,
+            backend: None,
         }],
     );
 
@@ -1242,7 +1244,6 @@ async fn multi_xaddr_fallback_png_format_negotiation_and_get_elements_fault_tole
     let wsd = WsdClient::new(cfg.eventing_config(), cfg.wsd_timeout()).unwrap();
     let scanner = Arc::new(WsScanner::new(
         wsd,
-        Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
         cfg.clone(),
     ));
@@ -1490,10 +1491,10 @@ async fn background_converter_pipelines_pages_and_drains_on_graceful_shutdown() 
             mode: None,
             format: None,
             converter: Some("slow".to_string()),
+            backend: None,
         }],
     );
     cfg.wsd = Some(WsdConfig {
-        enabled: true,
         timeout: 30,
         converters,
     });
@@ -1503,7 +1504,6 @@ async fn background_converter_pipelines_pages_and_drains_on_graceful_shutdown() 
     let wsd = WsdClient::new(cfg.eventing_config(), cfg.wsd_timeout()).unwrap();
     let scanner = Arc::new(WsScanner::new(
         wsd,
-        Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
         cfg.clone(),
     ));
@@ -1689,6 +1689,7 @@ async fn ipv6_loopback_end_to_end_callback_and_repository_matching() {
             mode: None,
             format: None,
             converter: None,
+            backend: None,
         }],
     );
     cfg.discovery.ipv6 = true;
@@ -1698,7 +1699,6 @@ async fn ipv6_loopback_end_to_end_callback_and_repository_matching() {
     let wsd = WsdClient::new(cfg.eventing_config(), cfg.wsd_timeout()).unwrap();
     let scanner = Arc::new(WsScanner::new(
         wsd,
-        Arc::new(SaneScanner::new(None)),
         ImageConverterService::from_current_dir(),
         cfg.clone(),
     ));
@@ -1929,6 +1929,7 @@ async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
             mode: Some("Gray".to_string()),
             format: None,
             converter: None,
+            backend: None,
         },
         ScanProfile {
             id: "p2".to_string(),
@@ -1938,11 +1939,11 @@ async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
             mode: Some("Color".to_string()),
             format: None,
             converter: None,
+            backend: None,
         },
     ];
 
     let sane_cfg = SaneConfig {
-        enabled: false, // Prove MFNP works with SANE even when WSD has sane.enabled = false!
         device: "pixma:MF220_{Ip}".to_string(),
         command: Some(fake_scanimage.to_string_lossy().into_owned()),
         args: vec![],
@@ -1956,7 +1957,6 @@ async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
     buttons.insert("custom2".to_string(), "ADF 300".to_string());
 
     let mfnp_cfg = MfnpConfig {
-        enabled: true,
         host: Some("127.0.0.1".to_string()),
         port: mock_port,
         poll_interval_ms: 40,
@@ -1974,6 +1974,7 @@ async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
         out_dir.path().to_string_lossy().into_owned(),
         profiles.clone(),
     );
+    app_cfg.menu = MenuMode::Both;
     app_cfg.sane = Some(sane_cfg.clone());
     let app_cfg = Arc::new(app_cfg);
 
@@ -1982,7 +1983,6 @@ async fn e2e_canon_mfnp_register_poll_button_ack_scan_and_unregister() {
     let converter = ImageConverterService::from_current_dir();
     let wsd_scanner: Arc<dyn ScanExecutor> = Arc::new(WsScanner::new(
         WsdClient::new(app_cfg.eventing_config(), app_cfg.wsd_timeout()).unwrap(),
-        Arc::clone(&sane_scanner),
         converter.clone(),
         app_cfg.clone(),
     ));

@@ -57,9 +57,9 @@ pub trait DirectScanJobStarter: Send + Sync {
     ) -> tokio::sync::oneshot::Receiver<()>;
 }
 
+/// WSD Scan protocol client and [`ScanExecutor`] (uses `WsdClient` and `[wsd].converters`).
 pub struct WsScanner {
     wsd: WsdClient,
-    sane: Arc<SaneScanner>,
     converter: ImageConverterService,
     config: Arc<AppConfig>,
 }
@@ -67,20 +67,14 @@ pub struct WsScanner {
 impl WsScanner {
     pub fn new(
         wsd: WsdClient,
-        sane: Arc<SaneScanner>,
         converter: ImageConverterService,
         config: Arc<AppConfig>,
     ) -> Self {
         Self {
             wsd,
-            sane,
             converter,
             config,
         }
-    }
-
-    fn use_sane_backend(&self) -> bool {
-        self.config.sane.as_ref().is_some_and(|s| s.enabled)
     }
 }
 
@@ -119,7 +113,7 @@ impl WsdDeviceClient for WsScanner {
         &self,
         scan_service_address: &str,
     ) -> Result<Option<ScannerConfiguration>> {
-        if self.use_sane_backend() {
+        if !self.config.uses_wsd_backend() {
             return Ok(None);
         }
         self.wsd
@@ -137,31 +131,23 @@ impl ScanExecutor for WsScanner {
         destination_token: &str,
         scan_ticket: &ScanTicket,
     ) -> Result<ScanJob> {
-        let mut job = if self.use_sane_backend() {
-            self.sane.create_scan_job(scan_ticket)
-        } else {
-            self.wsd
-                .create_scan_job(
-                    scan_service_address,
-                    scan_identifier,
-                    destination_token,
-                    scan_ticket,
-                )
-                .await?
-        };
+        let mut job = self
+            .wsd
+            .create_scan_job(
+                scan_service_address,
+                scan_identifier,
+                destination_token,
+                scan_ticket,
+            )
+            .await?;
         job.image_converter = scan_ticket.image_converter.clone();
         Ok(job)
     }
 
     async fn cancel_scan_job(&self, scan_service_address: &str, scan_job: &ScanJob) -> Result<()> {
-        if self.use_sane_backend() {
-            self.sane.cancel_scan_job(scan_job);
-            Ok(())
-        } else {
-            self.wsd
-                .cancel_scan_job(scan_service_address, scan_job)
-                .await
-        }
+        self.wsd
+            .cancel_scan_job(scan_service_address, scan_job)
+            .await
     }
 
     async fn retrieve_image(
@@ -169,15 +155,9 @@ impl ScanExecutor for WsScanner {
         scan_service_address: &str,
         scan_job: &ScanJob,
     ) -> std::result::Result<RetrievedImage, RetrieveImageError> {
-        if self.use_sane_backend() {
-            self.sane
-                .retrieve_image(scan_service_address, scan_job)
-                .await
-        } else {
-            self.wsd
-                .retrieve_image_to_temp(scan_service_address, scan_job, &std::env::temp_dir())
-                .await
-        }
+        self.wsd
+            .retrieve_image_to_temp(scan_service_address, scan_job, &std::env::temp_dir())
+            .await
     }
 
     async fn convert_image(
@@ -185,39 +165,19 @@ impl ScanExecutor for WsScanner {
         input_path: PathBuf,
         converter_name: Option<&str>,
     ) -> Result<PathBuf> {
-        let (converters, timeout_secs) = if self.use_sane_backend() {
-            (
-                self.config.sane.as_ref().map(|s| &s.converters),
-                self.config
-                    .sane
-                    .as_ref()
-                    .map(|s| s.timeout)
-                    .unwrap_or(DEFAULT_TIMEOUT_SECS),
-            )
-        } else {
-            (
-                self.config.wsd.as_ref().map(|w| &w.converters),
-                self.config
-                    .wsd
-                    .as_ref()
-                    .map(|w| w.timeout)
-                    .unwrap_or(DEFAULT_TIMEOUT_SECS),
-            )
-        };
-
+        let converters = self.config.wsd.as_ref().map(|w| &w.converters);
         self.converter
             .transform(
                 input_path,
                 converter_name,
                 converters,
-                Duration::from_secs(timeout_secs),
+                self.config.wsd_timeout(),
             )
             .await
     }
 }
 
-/// Direct SANE-only [`ScanExecutor`] used by Canon MFNP push-scan jobs so they always
-/// scan via SANE and `sane.converters`, even when `[sane].enabled = false` for WSD jobs.
+/// SANE [`ScanExecutor`] used by profiles routed to `backend = "sane"` and by Canon MFNP push-scan jobs.
 pub struct SaneScannerBackend {
     sane: Arc<SaneScanner>,
     converter: ImageConverterService,
@@ -273,18 +233,13 @@ impl ScanExecutor for SaneScannerBackend {
         converter_name: Option<&str>,
     ) -> Result<PathBuf> {
         let converters = self.sane_config.as_ref().map(|s| &s.converters);
-        let timeout_secs = self
+        let timeout = self
             .sane_config
             .as_ref()
-            .map(|s| s.timeout)
-            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+            .map(SaneConfig::timeout_duration)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS));
         self.converter
-            .transform(
-                input_path,
-                converter_name,
-                converters,
-                Duration::from_secs(timeout_secs),
-            )
+            .transform(input_path, converter_name, converters, timeout)
             .await
     }
 }

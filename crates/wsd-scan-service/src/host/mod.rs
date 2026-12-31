@@ -19,7 +19,7 @@ pub(crate) mod test_support {
     use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
     use crate::backend::ScanExecutor;
-    use crate::config::{AppConfig, DiscoveryConfig, ScanProfile};
+    use crate::config::{AppConfig, DiscoveryConfig, MenuMode, ScanBackend, ScanProfile};
     use crate::host::Device;
     use wsd_scan::{
         RetrieveImageError, RetrievedImage, ScanDestination, ScanDeviceMetadata, ScanJob,
@@ -227,6 +227,8 @@ pub(crate) mod test_support {
             port: 5000,
             output_dir,
             endpoint: "/wsd/scan".to_string(),
+            menu: MenuMode::Wsd,
+            backend: ScanBackend::Wsd,
             profiles: vec![ScanProfile {
                 id: "profile-1".to_string(),
                 name: "Scan 300".to_string(),
@@ -235,6 +237,7 @@ pub(crate) mod test_support {
                 mode: None,
                 format: None,
                 converter: None,
+                backend: None,
             }],
             subscription_ttl: 300,
             removal_grace_ms: 40,

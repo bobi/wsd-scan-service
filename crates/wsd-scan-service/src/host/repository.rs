@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use sane_scan::extract_device_address;
 use wsd_scan::{
     ScanDestination, ScanTicket, ScannerConfiguration, Subscription, SubscriptionEventType,
+    extract_device_address,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
