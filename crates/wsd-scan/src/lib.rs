@@ -25,7 +25,8 @@ pub use types::{
     AppSequence, DeviceHandler, InputSource, RetrieveImageError, RetrievedImage,
     RetrievedImageBytes, ScanDestination, ScanDeviceMetadata, ScanJob, ScanJobStarter, ScanTicket,
     ScannerConfiguration, Subscription, SubscriptionEndHandler, SubscriptionEventType,
-    WsdDeviceClient, format_to_extension, select_preferred_format, snap_resolution,
+    WsdDeviceClient, extract_device_address, format_to_extension, select_preferred_format,
+    snap_resolution,
 };
 
 #[cfg(feature = "callback")]

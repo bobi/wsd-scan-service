@@ -194,22 +194,26 @@ pub struct SaneConfig {
 }
 
 impl SaneConfig {
+    pub fn timeout_duration(&self) -> Duration {
+        Duration::from_secs(if self.timeout > 0 {
+            self.timeout
+        } else {
+            DEFAULT_TIMEOUT_SECS
+        })
+    }
+
     pub fn to_sane_options(&self) -> SaneOptions {
         SaneOptions {
             device: self.device.clone(),
             command: self.command.clone(),
             args: self.args.clone(),
             format: self.format.clone(),
-            timeout: Duration::from_secs(if self.timeout > 0 {
-                self.timeout
-            } else {
-                DEFAULT_TIMEOUT_SECS
-            }),
+            timeout: self.timeout_duration(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WsdConfig {
     #[serde(default = "default_timeout")]
@@ -217,6 +221,25 @@ pub struct WsdConfig {
 
     #[serde(default)]
     pub converters: HashMap<String, ConverterConfig>,
+}
+
+impl Default for WsdConfig {
+    fn default() -> Self {
+        Self {
+            timeout: default_timeout(),
+            converters: HashMap::new(),
+        }
+    }
+}
+
+impl WsdConfig {
+    pub fn timeout_duration(&self) -> Duration {
+        Duration::from_secs(if self.timeout > 0 {
+            self.timeout
+        } else {
+            DEFAULT_TIMEOUT_SECS
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,18 +525,25 @@ impl AppConfig {
     }
 
     pub fn wsd_timeout(&self) -> Duration {
-        let secs = self
-            .wsd
+        self.wsd
             .as_ref()
-            .map(|w| w.timeout)
-            .filter(|&s| s > 0)
-            .unwrap_or(DEFAULT_TIMEOUT_SECS);
-        Duration::from_secs(secs)
+            .map(WsdConfig::timeout_duration)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+    }
+
+    pub fn sane_timeout(&self) -> Duration {
+        self.sane
+            .as_ref()
+            .map(SaneConfig::timeout_duration)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS))
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.wsd_enabled() {
             let _ = self.bind_ip()?;
+            if self.renew_check_interval == 0 {
+                bail!("renew_check_interval must be greater than 0");
+            }
         }
 
         if self.subscription_ttl == 0 {
@@ -541,6 +571,52 @@ impl AppConfig {
             let default_mfnp = MfnpConfig::default();
             let mfnp = self.mfnp.as_ref().unwrap_or(&default_mfnp);
             crate::mfnp_mapping::validate_config(mfnp, &self.profiles)?;
+            for client in crate::mfnp_mapping::resolve_clients(mfnp, &self.profiles)? {
+                for profile in client.buttons.values() {
+                    if let Some(conv) = profile.converter.as_deref().filter(|c| !c.is_empty()) {
+                        let defined = self
+                            .sane
+                            .as_ref()
+                            .is_some_and(|s| s.converters.contains_key(conv));
+                        if !defined {
+                            bail!(
+                                "profile '{}' references unknown sane converter '{}' (used by mfnp client '{}')",
+                                profile.name,
+                                conv,
+                                client.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.wsd_enabled() {
+            for profile in &self.profiles {
+                if let Some(conv) = profile.converter.as_deref().filter(|c| !c.is_empty()) {
+                    let backend = self.effective_profile_backend(profile);
+                    let defined = match backend {
+                        ScanBackend::Wsd => self
+                            .wsd
+                            .as_ref()
+                            .is_some_and(|w| w.converters.contains_key(conv)),
+                        ScanBackend::Sane => self
+                            .sane
+                            .as_ref()
+                            .is_some_and(|s| s.converters.contains_key(conv)),
+                    };
+                    if !defined {
+                        let section = match backend {
+                            ScanBackend::Wsd => "wsd",
+                            ScanBackend::Sane => "sane",
+                        };
+                        bail!(
+                            "profile '{}' references unknown {section} converter '{conv}'",
+                            profile.name
+                        );
+                    }
+                }
+            }
         }
 
         if self.uses_sane_backend()
@@ -695,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_subscription_ttl_is_rejected() {
+    fn zero_subscription_ttl_and_renew_interval_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -710,6 +786,22 @@ mod tests {
         };
         let err = AppConfig::load_with_provider(&cli, Figment::new()).unwrap_err();
         assert!(err.to_string().contains("subscription_ttl"));
+
+        let renew_path = dir.path().join("zero-renew.toml");
+        std::fs::write(
+            &renew_path,
+            format!("output_dir = {:?}\nrenew_check_interval = 0\n", dir.path()),
+        )
+        .unwrap();
+        let err = AppConfig::load_with_provider(
+            &CliArgs {
+                config: renew_path,
+                ..Default::default()
+            },
+            Figment::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("renew_check_interval"));
     }
 
     #[test]

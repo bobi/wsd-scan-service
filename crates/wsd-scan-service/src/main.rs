@@ -70,42 +70,55 @@ async fn main() -> Result<()> {
     );
 
     let cancel = CancellationToken::new();
-
-    // Scanner backends & WSD client
-    let wsd_client_impl = WsdClient::new(config.eventing_config(), config.wsd_timeout())?;
-    let sane_options = config.sane.as_ref().map(|s| s.to_sane_options());
-    let sane_scanner = Arc::new(SaneScanner::new(sane_options));
     let converter = ImageConverterService::from_current_dir();
-    let ws_scanner = Arc::new(WsScanner::new(
-        wsd_client_impl,
-        converter.clone(),
-        Arc::clone(&config),
-    ));
-    let wsd_client: Arc<dyn WsdDeviceClient> = ws_scanner.clone();
-    let wsd_executor: Arc<dyn ScanExecutor> = ws_scanner;
-    let sane_executor: Arc<dyn ScanExecutor> = Arc::new(SaneScannerBackend::new(
-        Arc::clone(&sane_scanner),
-        converter,
-        config.sane.clone(),
-    ));
 
-    // Shared job queue & SANE expiration loop
+    // Optional WSD client & scan executor (only initialized when WSD menu is enabled)
+    let ws_scanner = if wsd_enabled {
+        let wsd_client_impl = WsdClient::new(config.eventing_config(), config.wsd_timeout())?;
+        Some(Arc::new(WsScanner::new(
+            wsd_client_impl,
+            converter.clone(),
+            Arc::clone(&config),
+        )))
+    } else {
+        None
+    };
+    let wsd_executor: Option<Arc<dyn ScanExecutor>> =
+        ws_scanner.as_ref().map(|s| Arc::clone(s) as Arc<dyn ScanExecutor>);
+
+    // Optional SANE scanner & expiration loop (only initialized when SANE backend or MFNP is used)
+    let (sane_scanner, sane_executor) = if config.uses_sane_backend() {
+        let sane_options = config.sane.as_ref().map(|s| s.to_sane_options());
+        let scanner = Arc::new(SaneScanner::new(sane_options));
+        let executor: Arc<dyn ScanExecutor> = Arc::new(SaneScannerBackend::new(
+            Arc::clone(&scanner),
+            converter,
+            config.sane.clone(),
+        ));
+        (Some(scanner), Some(executor))
+    } else {
+        (None, None)
+    };
+
+    // Shared job queue & optional SANE expiration loop
     let repository = Arc::new(DeviceRepository::new());
     let (scan_job_manager, scan_job_rx) = ScanJobManager::new_with_backends(
         Arc::clone(&config),
         Arc::clone(&repository),
         wsd_executor,
-        Some(Arc::clone(&sane_executor)),
+        sane_executor.clone(),
         cancel.clone(),
     );
 
-    let sane_task = tokio::spawn(Arc::clone(&sane_scanner).run_expiration_loop(cancel.clone()));
+    let sane_task = sane_scanner
+        .map(|s| tokio::spawn(s.run_expiration_loop(cancel.clone())));
     let job_task = tokio::spawn(Arc::clone(&scan_job_manager).run_processor(scan_job_rx));
 
     // Optional WSD stack (WS-Discovery + WS-Eventing renewal + HTTP callback server)
     let mut wsd_device_manager = None;
     let mut wsd_tasks = Vec::new();
-    if wsd_enabled {
+    if let Some(ws_scanner) = ws_scanner {
+        let wsd_client: Arc<dyn WsdDeviceClient> = ws_scanner;
         let removal_tracker = Arc::new(DeviceRemovalTracker::new(Duration::from_millis(
             config.removal_grace_ms,
         )));
@@ -167,7 +180,9 @@ async fn main() -> Result<()> {
     }
 
     // Optional Canon MFNP UDP push-scan stack
-    let mfnp_task = if mfnp_enabled {
+    let mfnp_task = if mfnp_enabled
+        && let Some(sane_executor) = sane_executor
+    {
         let mfnp_cfg = config.mfnp.clone().unwrap_or_default();
         let direct_starter: Arc<dyn DirectScanJobStarter> = scan_job_manager.clone();
         let profiles = config.profiles.clone();
@@ -188,7 +203,10 @@ async fn main() -> Result<()> {
     info!("Shutdown signal received, stopping services...");
     cancel.cancel();
 
-    let _ = tokio::join!(sane_task, job_task);
+    if let Some(task) = sane_task {
+        let _ = task.await;
+    }
+    let _ = job_task.await;
     for task in wsd_tasks {
         let _ = task.await;
     }

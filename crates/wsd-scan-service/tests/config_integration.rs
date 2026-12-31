@@ -298,3 +298,106 @@ fn invalid_converter_extension_fails_validation() {
         );
     }
 }
+
+#[test]
+fn unknown_profile_converter_and_zero_timeouts_are_handled() {
+    let dir = tempdir().unwrap();
+
+    // Unknown converter on a WSD profile -> rejected at startup
+    let bad_wsd_conv = dir.path().join("bad-wsd-conv.toml");
+    std::fs::write(
+        &bad_wsd_conv,
+        format!(
+            r#"
+ip = "127.0.0.1"
+output_dir = {:?}
+menu = "wsd"
+backend = "wsd"
+
+[[profiles]]
+name = "Bad Conv"
+resolution = 300
+converter = "autocrp"
+"#,
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let err = AppConfig::load_with_provider(
+        &CliArgs {
+            config: bad_wsd_conv,
+            ..Default::default()
+        },
+        Figment::new(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown wsd converter 'autocrp'"));
+
+    // Unknown converter on an MFNP-mapped profile -> rejected at startup
+    let bad_mfnp_conv = dir.path().join("bad-mfnp-conv.toml");
+    std::fs::write(
+        &bad_mfnp_conv,
+        format!(
+            r#"
+ip = "127.0.0.1"
+output_dir = {:?}
+menu = "mfnp"
+
+[sane]
+device = "pixma:MF220_{{Ip}}"
+
+[[profiles]]
+name = "Color 300"
+resolution = 300
+converter = "missing"
+"#,
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let err = AppConfig::load_with_provider(
+        &CliArgs {
+            config: bad_mfnp_conv,
+            ..Default::default()
+        },
+        Figment::new(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown sane converter 'missing'"));
+
+    // Explicit timeout = 0 falls back to DEFAULT_TIMEOUT_SECS (180s)
+    let zero_timeout = dir.path().join("zero-timeout.toml");
+    std::fs::write(
+        &zero_timeout,
+        format!(
+            r#"
+ip = "127.0.0.1"
+output_dir = {:?}
+backend = "sane"
+
+[sane]
+device = "pixma:MF220_{{Ip}}"
+timeout = 0
+
+[wsd]
+timeout = 0
+"#,
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let cfg = AppConfig::load_with_provider(
+        &CliArgs {
+            config: zero_timeout,
+            ..Default::default()
+        },
+        Figment::new(),
+    )
+    .unwrap();
+    assert_eq!(cfg.wsd_timeout(), std::time::Duration::from_secs(180));
+    assert_eq!(cfg.sane_timeout(), std::time::Duration::from_secs(180));
+    assert_eq!(
+        wsd_scan_service::config::WsdConfig::default().timeout_duration(),
+        std::time::Duration::from_secs(180)
+    );
+}

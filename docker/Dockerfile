@@ -27,4 +27,4 @@ COPY --chown=${USER_ID}:${GROUP_ID} scripts /app/scripts
 
 VOLUME ["/app/scans"]
 
-ENTRYPOINT ["sh", "-c", "umask 0002 && /app/wsd-scan-service"]
+ENTRYPOINT ["sh", "-c", "umask 0002 && exec /app/wsd-scan-service \"$@\"", "--"]

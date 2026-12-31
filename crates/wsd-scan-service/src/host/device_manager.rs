@@ -580,96 +580,97 @@ fn build_scan_tickets(
     default_backend: ScanBackend,
     scanner_config: Option<&ScannerConfiguration>,
 ) -> HashMap<String, ScanTicket> {
-    let default_ticket = ScanTicket::default();
-
     profiles
         .iter()
         .map(|p| {
             // Only negotiate against WSD ScannerConfiguration for profiles that actually run via WSD;
             // SANE profiles keep their explicit resolution/format/mode untouched.
-            let effective_backend = p.backend.unwrap_or(default_backend);
-            let wsd_cfg = match effective_backend {
+            let wsd_cfg = match p.backend.unwrap_or(default_backend) {
                 ScanBackend::Wsd => scanner_config,
                 ScanBackend::Sane => None,
             };
-
-            let negotiated_quality = wsd_cfg
-                .and_then(|c| c.compression_quality_range)
-                .map(|(min, max)| default_ticket.quality.clamp(min, max))
-                .unwrap_or(default_ticket.quality);
-            let negotiated_auto_detect = wsd_cfg
-                .and_then(|c| c.document_size_auto_detect_supported)
-                .unwrap_or(default_ticket.size_auto_detect);
-            let negotiated_content_type = wsd_cfg
-                .map(|c| &c.content_types_supported)
-                .filter(|list| !list.is_empty())
-                .map(|list| {
-                    list.iter()
-                        .find(|ct| ct.eq_ignore_ascii_case(&default_ticket.content_type))
-                        .or_else(|| list.iter().find(|ct| ct.eq_ignore_ascii_case("Auto")))
-                        .unwrap_or(&list[0])
-                        .clone()
-                })
-                .unwrap_or_else(|| default_ticket.content_type.clone());
-
-            let format = match wsd_cfg {
-                Some(cfg) => {
-                    select_preferred_format(p.format.as_deref(), &cfg.formats_supported)
-                }
-                None => p
-                    .format
-                    .clone()
-                    .unwrap_or_else(|| default_ticket.format.clone()),
-            };
-            let input_source = p.source.as_deref().map(InputSource::parse);
-            let resolution = match wsd_cfg {
-                Some(cfg) => {
-                    let supported = cfg.resolutions_for_source(input_source.as_ref());
-                    let snapped = snap_resolution(p.resolution, supported);
-                    if snapped != p.resolution {
-                        debug!(
-                            profile = %p.name,
-                            requested = p.resolution,
-                            negotiated = snapped,
-                            "Adjusted profile resolution to scanner-supported DPI"
-                        );
-                    }
-                    snapped
-                }
-                None => p.resolution,
-            };
-            let content_type = match (&p.mode, wsd_cfg) {
-                (Some(mode), None) if !mode.trim().is_empty() => mode.clone(),
-                (Some(mode), Some(cfg))
-                    if !mode.trim().is_empty()
-                        && cfg
-                            .content_types_supported
-                            .iter()
-                            .any(|ct| ct.eq_ignore_ascii_case(mode)) =>
-                {
-                    cfg.content_types_supported
-                        .iter()
-                        .find(|ct| ct.eq_ignore_ascii_case(mode))
-                        .cloned()
-                        .unwrap_or_else(|| negotiated_content_type.clone())
-                }
-                _ => negotiated_content_type,
-            };
-            (
-                p.id.clone(),
-                ScanTicket {
-                    format,
-                    quality: negotiated_quality,
-                    input_source,
-                    content_type,
-                    size_auto_detect: negotiated_auto_detect,
-                    resolution,
-                    image_converter: p.converter.clone(),
-                    ..ScanTicket::default()
-                },
-            )
+            (p.id.clone(), build_profile_ticket(p, wsd_cfg))
         })
         .collect()
+}
+
+fn build_profile_ticket(
+    profile: &ScanProfile,
+    wsd_cfg: Option<&ScannerConfiguration>,
+) -> ScanTicket {
+    let default_ticket = ScanTicket::default();
+
+    let quality = wsd_cfg
+        .and_then(|c| c.compression_quality_range)
+        .map(|(min, max)| default_ticket.quality.clamp(min, max))
+        .unwrap_or(default_ticket.quality);
+    let size_auto_detect = wsd_cfg
+        .and_then(|c| c.document_size_auto_detect_supported)
+        .unwrap_or(default_ticket.size_auto_detect);
+    let negotiated_content_type = wsd_cfg
+        .map(|c| &c.content_types_supported)
+        .filter(|list| !list.is_empty())
+        .map(|list| {
+            list.iter()
+                .find(|ct| ct.eq_ignore_ascii_case(&default_ticket.content_type))
+                .or_else(|| list.iter().find(|ct| ct.eq_ignore_ascii_case("Auto")))
+                .unwrap_or(&list[0])
+                .clone()
+        })
+        .unwrap_or_else(|| default_ticket.content_type.clone());
+
+    let format = match wsd_cfg {
+        Some(cfg) => select_preferred_format(profile.format.as_deref(), &cfg.formats_supported),
+        None => profile
+            .format
+            .clone()
+            .unwrap_or_else(|| default_ticket.format.clone()),
+    };
+    let input_source = profile.source.as_deref().map(InputSource::parse);
+    let resolution = match wsd_cfg {
+        Some(cfg) => {
+            let supported = cfg.resolutions_for_source(input_source.as_ref());
+            let snapped = snap_resolution(profile.resolution, supported);
+            if snapped != profile.resolution {
+                debug!(
+                    profile = %profile.name,
+                    requested = profile.resolution,
+                    negotiated = snapped,
+                    "Adjusted profile resolution to scanner-supported DPI"
+                );
+            }
+            snapped
+        }
+        None => profile.resolution,
+    };
+    let content_type = match (&profile.mode, wsd_cfg) {
+        (Some(mode), None) if !mode.trim().is_empty() => mode.clone(),
+        (Some(mode), Some(cfg))
+            if !mode.trim().is_empty()
+                && cfg
+                    .content_types_supported
+                    .iter()
+                    .any(|ct| ct.eq_ignore_ascii_case(mode)) =>
+        {
+            cfg.content_types_supported
+                .iter()
+                .find(|ct| ct.eq_ignore_ascii_case(mode))
+                .cloned()
+                .unwrap_or_else(|| negotiated_content_type.clone())
+        }
+        _ => negotiated_content_type,
+    };
+
+    ScanTicket {
+        format,
+        quality,
+        input_source,
+        content_type,
+        size_auto_detect,
+        resolution,
+        image_converter: profile.converter.clone(),
+        ..default_ticket
+    }
 }
 
 fn is_stale_app_sequence(device: &Device, incoming: &AppSequence) -> bool {

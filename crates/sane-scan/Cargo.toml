@@ -11,7 +11,6 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
-url.workspace = true
 uuid.workspace = true
 wsd-scan = { workspace = true, default-features = false }
 

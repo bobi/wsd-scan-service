@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 const MAX_CONCURRENT_JOB_STARTS: usize = 16;
 const POST_PROCESSOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_CANCEL_JOB_TIMEOUT: Duration = Duration::from_secs(2);
 
 use crate::backend::{DirectScanJobStarter, ScanExecutor};
 use crate::config::{AppConfig, ScanBackend};
@@ -40,7 +41,7 @@ struct PostProcessItem {
 pub struct ScanJobManager {
     config: Arc<AppConfig>,
     repository: Arc<DeviceRepository>,
-    wsd_scanner: Arc<dyn ScanExecutor>,
+    wsd_scanner: Option<Arc<dyn ScanExecutor>>,
     sane_scanner: Option<Arc<dyn ScanExecutor>>,
     tx: mpsc::Sender<QueuedScanJob>,
     start_permits: Arc<Semaphore>,
@@ -54,13 +55,13 @@ impl ScanJobManager {
         scanner: Arc<dyn ScanExecutor>,
         cancel: CancellationToken,
     ) -> (Arc<Self>, mpsc::Receiver<QueuedScanJob>) {
-        Self::new_with_backends(config, repository, scanner, None, cancel)
+        Self::new_with_backends(config, repository, Some(scanner), None, cancel)
     }
 
     pub fn new_with_backends(
         config: Arc<AppConfig>,
         repository: Arc<DeviceRepository>,
-        wsd_scanner: Arc<dyn ScanExecutor>,
+        wsd_scanner: Option<Arc<dyn ScanExecutor>>,
         sane_scanner: Option<Arc<dyn ScanExecutor>>,
         cancel: CancellationToken,
     ) -> (Arc<Self>, mpsc::Receiver<QueuedScanJob>) {
@@ -119,13 +120,24 @@ impl ScanJobManager {
             Ok(count) => info!(job_id, count, "Successfully retrieved images for job"),
             Err(err) => {
                 error!(job_id, error = %err, "Failed to retrieve image for job");
-                if err.should_cancel_job()
-                    && let Err(cancel_err) = queued
+                if err.should_cancel_job() {
+                    let cancel_fut = queued
                         .backend
-                        .cancel_scan_job(&queued.scan_service_address, &queued.scan_job)
-                        .await
-                {
-                    warn!(job_id, error = %cancel_err, "Failed to cancel job");
+                        .cancel_scan_job(&queued.scan_service_address, &queued.scan_job);
+                    let cancel_res = if self.cancel.is_cancelled() {
+                        match tokio::time::timeout(SHUTDOWN_CANCEL_JOB_TIMEOUT, cancel_fut).await {
+                            Ok(res) => res,
+                            Err(_) => {
+                                warn!(job_id, "Timed out cancelling scan job during shutdown");
+                                Ok(())
+                            }
+                        }
+                    } else {
+                        cancel_fut.await
+                    };
+                    if let Err(cancel_err) = cancel_res {
+                        warn!(job_id, error = %cancel_err, "Failed to cancel job");
+                    }
                 }
             }
         }
@@ -141,6 +153,7 @@ impl ScanJobManager {
         post_tx: &mpsc::Sender<PostProcessItem>,
     ) -> std::result::Result<u32, RetrieveImageError> {
         let target_count = queued.scan_job.images_to_transfer;
+        let job_timestamp = Local::now().format("%Y-%m-%d_%H%M%S").to_string();
         let mut retrieved: u32 = 0;
 
         while target_count == 0 || retrieved < target_count {
@@ -148,11 +161,17 @@ impl ScanJobManager {
                 return Err(RetrieveImageError::Other(anyhow!("Service shutting down")));
             }
 
-            let image_path = match queued
-                .backend
-                .retrieve_image(&queued.scan_service_address, &queued.scan_job)
-                .await?
-            {
+            let next_image = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    return Err(RetrieveImageError::Other(anyhow!("Service shutting down")));
+                }
+                res = queued
+                    .backend
+                    .retrieve_image(&queued.scan_service_address, &queued.scan_job) => res?,
+            };
+
+            let image_path = match next_image {
                 RetrievedImage::File(path) => path,
                 RetrievedImage::NoMoreImages => {
                     debug!(
@@ -189,7 +208,7 @@ impl ScanJobManager {
                 raw_path: image_guard.into_path(),
                 converter_name: queued.scan_job.image_converter.clone(),
                 default_ext,
-                timestamp: Local::now().format("%Y-%m-%d_%H%M%S").to_string(),
+                timestamp: job_timestamp.clone(),
                 backend: Arc::clone(&queued.backend),
             };
 
@@ -353,9 +372,17 @@ impl ScanJobStarter for ScanJobManager {
             return;
         };
 
-        let scanner = match profile_backend {
-            ScanBackend::Sane => Arc::clone(self.sane_scanner.as_ref().unwrap_or(&self.wsd_scanner)),
-            ScanBackend::Wsd => Arc::clone(&self.wsd_scanner),
+        let selected_scanner = match profile_backend {
+            ScanBackend::Sane => self.sane_scanner.as_ref().or(self.wsd_scanner.as_ref()),
+            ScanBackend::Wsd => self.wsd_scanner.as_ref(),
+        };
+        let Some(scanner) = selected_scanner.cloned() else {
+            error!(
+                device_id = %device.device_id,
+                backend = ?profile_backend,
+                "No scan executor configured for profile backend"
+            );
+            return;
         };
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
@@ -720,7 +747,7 @@ mod tests {
         let (manager, rx) = ScanJobManager::new_with_backends(
             Arc::new(cfg),
             Arc::clone(&repo),
-            wsd_fake.clone(),
+            Some(wsd_fake.clone()),
             Some(sane_fake.clone()),
             cancel.clone(),
         );
@@ -757,5 +784,87 @@ mod tests {
 
         cancel.cancel();
         let _ = proc_task.await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_inflight_retrieve_image_promptly() {
+        struct HangingRetrieveExecutor {
+            started: Arc<tokio::sync::Notify>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ScanExecutor for HangingRetrieveExecutor {
+            async fn create_scan_job(
+                &self,
+                _scan_service_address: &str,
+                _scan_identifier: &str,
+                _destination_token: &str,
+                _scan_ticket: &ScanTicket,
+            ) -> anyhow::Result<ScanJob> {
+                Ok(ScanJob {
+                    job_id: 99,
+                    job_token: "tok".to_string(),
+                    images_to_transfer: 1,
+                    document_format: Some("jfif".to_string()),
+                    image_converter: None,
+                })
+            }
+
+            async fn cancel_scan_job(
+                &self,
+                _scan_service_address: &str,
+                _scan_job: &ScanJob,
+            ) -> anyhow::Result<()> {
+                self.cancelled.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn retrieve_image(
+                &self,
+                _scan_service_address: &str,
+                _scan_job: &ScanJob,
+            ) -> std::result::Result<RetrievedImage, RetrieveImageError> {
+                self.started.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let cfg = sample_config(dir.path().to_string_lossy().into_owned());
+        let repo = Arc::new(DeviceRepository::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hanging = Arc::new(HangingRetrieveExecutor {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        });
+
+        let cancel = CancellationToken::new();
+        let (manager, rx) = ScanJobManager::new(
+            Arc::new(cfg),
+            Arc::clone(&repo),
+            hanging.clone(),
+            cancel.clone(),
+        );
+        let proc_task = tokio::spawn(Arc::clone(&manager).run_processor(rx));
+
+        let _done = manager.start_direct_job(
+            "dev-hang".to_string(),
+            "192.168.1.50".to_string(),
+            ScanTicket::default(),
+            hanging,
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("retrieve_image should have started");
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), proc_task)
+            .await
+            .expect("processor should exit promptly when cancelled during retrieve_image")
+            .unwrap();
+        assert!(cancelled.load(Ordering::SeqCst));
     }
 }

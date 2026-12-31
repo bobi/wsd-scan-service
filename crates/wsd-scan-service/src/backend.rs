@@ -166,19 +166,12 @@ impl ScanExecutor for WsScanner {
         converter_name: Option<&str>,
     ) -> Result<PathBuf> {
         let converters = self.config.wsd.as_ref().map(|w| &w.converters);
-        let timeout_secs = self
-            .config
-            .wsd
-            .as_ref()
-            .map(|w| w.timeout)
-            .unwrap_or(DEFAULT_TIMEOUT_SECS);
-
         self.converter
             .transform(
                 input_path,
                 converter_name,
                 converters,
-                Duration::from_secs(timeout_secs),
+                self.config.wsd_timeout(),
             )
             .await
     }
@@ -240,18 +233,13 @@ impl ScanExecutor for SaneScannerBackend {
         converter_name: Option<&str>,
     ) -> Result<PathBuf> {
         let converters = self.sane_config.as_ref().map(|s| &s.converters);
-        let timeout_secs = self
+        let timeout = self
             .sane_config
             .as_ref()
-            .map(|s| s.timeout)
-            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+            .map(SaneConfig::timeout_duration)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS));
         self.converter
-            .transform(
-                input_path,
-                converter_name,
-                converters,
-                Duration::from_secs(timeout_secs),
-            )
+            .transform(input_path, converter_name, converters, timeout)
             .await
     }
 }

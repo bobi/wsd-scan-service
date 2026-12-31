@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanDeviceMetadata {
@@ -137,6 +139,29 @@ pub struct ScanJob {
     pub images_to_transfer: u32,
     pub document_format: Option<String>,
     pub image_converter: Option<String>,
+}
+
+/// Extracts the normalized host/IP address (without IPv6 brackets) from a URL or host string.
+pub fn extract_device_address(address: &str) -> String {
+    if let Ok(url) = Url::parse(address)
+        && let Some(host) = url.host()
+    {
+        return match host {
+            url::Host::Ipv6(v6) => v6.to_string(),
+            url::Host::Ipv4(v4) => v4.to_string(),
+            url::Host::Domain(d) => d.to_string(),
+        };
+    }
+
+    let trimmed = address
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip.to_string();
+    }
+
+    trimmed.to_string()
 }
 
 /// Maps a WSD `FormatValue` (e.g. `jfif`, `exif`, `png`, `tiff-single-uncompressed`) to a file extension.
