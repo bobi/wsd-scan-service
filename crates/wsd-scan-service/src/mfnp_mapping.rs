@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use wsd_scan::{InputSource, ScanTicket};
 
 use crate::backend::{DirectScanJobStarter, ScanExecutor};
-use crate::config::{MFNP_MAX_NAME_LEN, MfnpConfig, ScanProfile};
+use crate::config::{MFNP_MAX_NAME_LEN, MfnpConfig, ScanBackend, ScanProfile};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMfnpClient {
@@ -160,7 +160,19 @@ pub fn validate_config(mfnp: &MfnpConfig, profiles: &[ScanProfile]) -> Result<()
     {
         bail!("mfnp.host must not be empty when specified");
     }
-    let _ = resolve_clients(mfnp, profiles)?;
+    let clients = resolve_clients(mfnp, profiles)?;
+    for client in &clients {
+        for (button_code, profile) in &client.buttons {
+            if profile.backend == Some(ScanBackend::Wsd) {
+                bail!(
+                    "mfnp client '{}' button {} references profile '{}' with backend = 'wsd', which is not supported by Canon MFNP",
+                    client.name,
+                    button_code,
+                    profile.name
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -170,7 +182,7 @@ pub fn resolve_clients(
 ) -> Result<Vec<ResolvedMfnpClient>> {
     if mfnp.clients.is_empty() {
         if profiles.is_empty() {
-            bail!("At least one [[profiles]] entry must be configured when mfnp.enabled is true");
+            bail!("At least one [[profiles]] entry must be configured when MFNP menu is enabled");
         }
         let default_name = system_hostname().to_string();
         return Ok(vec![ResolvedMfnpClient {
@@ -350,6 +362,7 @@ mod tests {
                 mode: Some("Color".to_string()),
                 format: None,
                 converter: None,
+                backend: None,
             },
             ScanProfile {
                 id: "p2".to_string(),
@@ -359,6 +372,7 @@ mod tests {
                 mode: Some("Gray".to_string()),
                 format: None,
                 converter: Some("autocrop".to_string()),
+                backend: None,
             },
         ];
 
@@ -368,7 +382,6 @@ mod tests {
         buttons.insert("3".to_string(), "Color 300".to_string());
 
         let mfnp = MfnpConfig {
-            enabled: true,
             host: Some("192.168.8.20".to_string()),
             clients: vec![MfnpClientConfig {
                 name: "Scan Server".to_string(),
@@ -389,7 +402,6 @@ mod tests {
         dup.insert("1".to_string(), "Color 300".to_string());
         dup.insert("color".to_string(), "Gray 300".to_string());
         let bad_mfnp = MfnpConfig {
-            enabled: true,
             clients: vec![MfnpClientConfig {
                 name: "Scan Server".to_string(),
                 host_name: None,

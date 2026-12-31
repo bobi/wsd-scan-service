@@ -8,7 +8,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{AppConfig, ScanProfile};
+use crate::config::{AppConfig, ScanBackend, ScanProfile};
 use crate::host::Device;
 use crate::host::removal_tracker::DeviceRemovalTracker;
 use crate::host::repository::DeviceRepository;
@@ -179,7 +179,11 @@ impl DeviceManager {
         let mut subscriptions = HashMap::new();
         subscriptions.insert(SubscriptionEventType::ScanAvailableEvent, subscription);
 
-        let scan_tickets = build_scan_tickets(&self.config.profiles, scanner_config.as_ref());
+        let scan_tickets = build_scan_tickets(
+            &self.config.profiles,
+            self.config.backend,
+            scanner_config.as_ref(),
+        );
 
         let mut last_message_numbers = HashMap::new();
         last_message_numbers.insert(
@@ -316,7 +320,11 @@ impl DeviceManager {
         device.scan_service_address = updated_metadata.scan_service_address;
         device.metadata_version = metadata_version;
         device.subscriptions = new_subscriptions;
-        device.scan_tickets = build_scan_tickets(&self.config.profiles, scanner_config.as_ref());
+        device.scan_tickets = build_scan_tickets(
+            &self.config.profiles,
+            self.config.backend,
+            scanner_config.as_ref(),
+        );
         device.scanner_config = scanner_config;
 
         self.repository.update(device);
@@ -569,32 +577,42 @@ impl SubscriptionEndHandler for DeviceManager {
 
 fn build_scan_tickets(
     profiles: &[ScanProfile],
+    default_backend: ScanBackend,
     scanner_config: Option<&ScannerConfiguration>,
 ) -> HashMap<String, ScanTicket> {
     let default_ticket = ScanTicket::default();
-    let negotiated_quality = scanner_config
-        .and_then(|c| c.compression_quality_range)
-        .map(|(min, max)| default_ticket.quality.clamp(min, max))
-        .unwrap_or(default_ticket.quality);
-    let negotiated_auto_detect = scanner_config
-        .and_then(|c| c.document_size_auto_detect_supported)
-        .unwrap_or(default_ticket.size_auto_detect);
-    let negotiated_content_type = scanner_config
-        .map(|c| &c.content_types_supported)
-        .filter(|list| !list.is_empty())
-        .map(|list| {
-            list.iter()
-                .find(|ct| ct.eq_ignore_ascii_case(&default_ticket.content_type))
-                .or_else(|| list.iter().find(|ct| ct.eq_ignore_ascii_case("Auto")))
-                .unwrap_or(&list[0])
-                .clone()
-        })
-        .unwrap_or_else(|| default_ticket.content_type.clone());
 
     profiles
         .iter()
         .map(|p| {
-            let format = match scanner_config {
+            // Only negotiate against WSD ScannerConfiguration for profiles that actually run via WSD;
+            // SANE profiles keep their explicit resolution/format/mode untouched.
+            let effective_backend = p.backend.unwrap_or(default_backend);
+            let wsd_cfg = match effective_backend {
+                ScanBackend::Wsd => scanner_config,
+                ScanBackend::Sane => None,
+            };
+
+            let negotiated_quality = wsd_cfg
+                .and_then(|c| c.compression_quality_range)
+                .map(|(min, max)| default_ticket.quality.clamp(min, max))
+                .unwrap_or(default_ticket.quality);
+            let negotiated_auto_detect = wsd_cfg
+                .and_then(|c| c.document_size_auto_detect_supported)
+                .unwrap_or(default_ticket.size_auto_detect);
+            let negotiated_content_type = wsd_cfg
+                .map(|c| &c.content_types_supported)
+                .filter(|list| !list.is_empty())
+                .map(|list| {
+                    list.iter()
+                        .find(|ct| ct.eq_ignore_ascii_case(&default_ticket.content_type))
+                        .or_else(|| list.iter().find(|ct| ct.eq_ignore_ascii_case("Auto")))
+                        .unwrap_or(&list[0])
+                        .clone()
+                })
+                .unwrap_or_else(|| default_ticket.content_type.clone());
+
+            let format = match wsd_cfg {
                 Some(cfg) => {
                     select_preferred_format(p.format.as_deref(), &cfg.formats_supported)
                 }
@@ -604,7 +622,7 @@ fn build_scan_tickets(
                     .unwrap_or_else(|| default_ticket.format.clone()),
             };
             let input_source = p.source.as_deref().map(InputSource::parse);
-            let resolution = match scanner_config {
+            let resolution = match wsd_cfg {
                 Some(cfg) => {
                     let supported = cfg.resolutions_for_source(input_source.as_ref());
                     let snapped = snap_resolution(p.resolution, supported);
@@ -620,7 +638,7 @@ fn build_scan_tickets(
                 }
                 None => p.resolution,
             };
-            let content_type = match (&p.mode, scanner_config) {
+            let content_type = match (&p.mode, wsd_cfg) {
                 (Some(mode), None) if !mode.trim().is_empty() => mode.clone(),
                 (Some(mode), Some(cfg))
                     if !mode.trim().is_empty()
@@ -635,7 +653,7 @@ fn build_scan_tickets(
                         .cloned()
                         .unwrap_or_else(|| negotiated_content_type.clone())
                 }
-                _ => negotiated_content_type.clone(),
+                _ => negotiated_content_type,
             };
             (
                 p.id.clone(),
@@ -921,7 +939,19 @@ mod tests {
     async fn negotiates_scan_tickets_from_scanner_configuration() {
         let dir = tempdir().unwrap();
         let mut cfg = sample_config(dir.path().to_string_lossy().into_owned());
+        cfg.backend = ScanBackend::Sane;
         cfg.profiles[0].resolution = 600;
+        cfg.profiles[0].backend = Some(ScanBackend::Wsd);
+        cfg.profiles.push(ScanProfile {
+            id: "profile-sane".to_string(),
+            name: "Sane 600".to_string(),
+            resolution: 600,
+            source: None,
+            mode: Some("Color".to_string()),
+            format: None,
+            converter: None,
+            backend: None, // inherits global ScanBackend::Sane
+        });
         let repo = Arc::new(DeviceRepository::new());
         let tracker = Arc::new(DeviceRemovalTracker::new(Duration::from_millis(40)));
         let fake = Arc::new(FakeScanner::new());
@@ -952,12 +982,20 @@ mod tests {
             .unwrap();
 
         let dev = repo.get_by_id("dev-1").unwrap();
-        let ticket = &dev.scan_tickets["profile-1"];
-        assert_eq!(ticket.format, "exif");
-        assert_eq!(ticket.quality, 50);
-        assert_eq!(ticket.content_type, "Photo");
-        assert!(!ticket.size_auto_detect);
-        assert_eq!(ticket.resolution, 300);
+        let wsd_ticket = &dev.scan_tickets["profile-1"];
+        assert_eq!(wsd_ticket.format, "exif");
+        assert_eq!(wsd_ticket.quality, 50);
+        assert_eq!(wsd_ticket.content_type, "Photo");
+        assert!(!wsd_ticket.size_auto_detect);
+        assert_eq!(wsd_ticket.resolution, 300);
+
+        // SANE profile must NOT be clamped/rewritten by WSD ScannerConfiguration
+        let sane_ticket = &dev.scan_tickets["profile-sane"];
+        assert_eq!(sane_ticket.format, "jfif");
+        assert_eq!(sane_ticket.quality, 100);
+        assert_eq!(sane_ticket.content_type, "Color");
+        assert!(sane_ticket.size_auto_detect);
+        assert_eq!(sane_ticket.resolution, 600);
     }
 
     #[test]

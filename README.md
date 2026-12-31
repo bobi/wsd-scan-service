@@ -48,5 +48,5 @@ docker-compose -f docker/docker-compose-local.yaml up
 
 Configuration is layered via `figment` + `clap` (higher priority overrides lower):
 1. `config.toml` (override path with `-c/--config <path>` or `WSD_CONFIG`) — see [docker/config.toml](docker/config.toml)
-2. Environment variables prefixed with `WSD_` (use `__` for nested tables, e.g. `WSD_OUTPUT_DIR=/app/scans`, `WSD_SANE__ENABLED=false`, `WSD_DISCOVERY__IPV6=true`)
+2. Environment variables prefixed with `WSD_` (use `__` for nested tables, e.g. `WSD_OUTPUT_DIR=/app/scans`, `WSD_MENU=mfnp`, `WSD_BACKEND=wsd`, `WSD_DISCOVERY__IPV6=true`)
 3. CLI flags (`--ip`, `--port`, `--output-dir`, `--endpoint`; run `cargo run -- --help` for full usage)

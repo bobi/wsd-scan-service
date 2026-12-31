@@ -12,7 +12,7 @@ const MAX_CONCURRENT_JOB_STARTS: usize = 16;
 const POST_PROCESSOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::backend::{DirectScanJobStarter, ScanExecutor};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ScanBackend};
 use crate::host::file_utils::{TempFileGuard, move_to_unique_file};
 use crate::host::repository::DeviceRepository;
 use wsd_scan::{
@@ -40,7 +40,8 @@ struct PostProcessItem {
 pub struct ScanJobManager {
     config: Arc<AppConfig>,
     repository: Arc<DeviceRepository>,
-    scanner: Arc<dyn ScanExecutor>,
+    wsd_scanner: Arc<dyn ScanExecutor>,
+    sane_scanner: Option<Arc<dyn ScanExecutor>>,
     tx: mpsc::Sender<QueuedScanJob>,
     start_permits: Arc<Semaphore>,
     cancel: CancellationToken,
@@ -53,11 +54,22 @@ impl ScanJobManager {
         scanner: Arc<dyn ScanExecutor>,
         cancel: CancellationToken,
     ) -> (Arc<Self>, mpsc::Receiver<QueuedScanJob>) {
+        Self::new_with_backends(config, repository, scanner, None, cancel)
+    }
+
+    pub fn new_with_backends(
+        config: Arc<AppConfig>,
+        repository: Arc<DeviceRepository>,
+        wsd_scanner: Arc<dyn ScanExecutor>,
+        sane_scanner: Option<Arc<dyn ScanExecutor>>,
+        cancel: CancellationToken,
+    ) -> (Arc<Self>, mpsc::Receiver<QueuedScanJob>) {
         let (tx, rx) = mpsc::channel(64);
         let manager = Arc::new(Self {
             config,
             repository,
-            scanner,
+            wsd_scanner,
+            sane_scanner,
             tx,
             start_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_JOB_STARTS)),
             cancel,
@@ -314,6 +326,7 @@ impl ScanJobStarter for ScanJobManager {
             return;
         };
 
+        let profile_backend = self.config.profile_backend_by_id(&client_context);
         let mut ticket = device
             .scan_tickets
             .get(&client_context)
@@ -321,7 +334,9 @@ impl ScanJobStarter for ScanJobManager {
             .unwrap_or_default();
         if let Some(src) = input_source {
             ticket.input_source = Some(InputSource::parse(&src));
-            if let Some(cfg) = &device.scanner_config {
+            if profile_backend == ScanBackend::Wsd
+                && let Some(cfg) = &device.scanner_config
+            {
                 let supported = cfg.resolutions_for_source(ticket.input_source.as_ref());
                 ticket.resolution = snap_resolution(ticket.resolution, supported);
             }
@@ -338,7 +353,10 @@ impl ScanJobStarter for ScanJobManager {
             return;
         };
 
-        let scanner = Arc::clone(&self.scanner);
+        let scanner = match profile_backend {
+            ScanBackend::Sane => Arc::clone(self.sane_scanner.as_ref().unwrap_or(&self.wsd_scanner)),
+            ScanBackend::Wsd => Arc::clone(&self.wsd_scanner),
+        };
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
 
@@ -358,11 +376,11 @@ impl ScanJobStarter for ScanJobManager {
                                 completion_tx: None,
                             };
                             if tx.send(queued).await.is_ok() {
-                                info!(job_id, device_id = %dev_id, "Added new scan job to process");
+                                info!(job_id, device_id = %dev_id, backend = ?profile_backend, "Added new scan job to process");
                             }
                         }
                         Err(err) => {
-                            error!(device_id = %device.device_id, error = %err, "Failed to create scan job");
+                            error!(device_id = %device.device_id, backend = ?profile_backend, error = %err, "Failed to create scan job");
                         }
                     }
                 }
@@ -650,5 +668,94 @@ mod tests {
 
         assert_eq!(fake.convert_counter.load(Ordering::Relaxed), 2);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn routes_jobs_to_per_profile_backend_override() {
+        let dir = tempdir().unwrap();
+        let mut cfg = sample_config(dir.path().to_string_lossy().into_owned());
+        cfg.backend = ScanBackend::Sane;
+        cfg.profiles.push(crate::config::ScanProfile {
+            id: "profile-adf-wsd".to_string(),
+            name: "ADF via WSD".to_string(),
+            resolution: 300,
+            source: Some("ADF".to_string()),
+            mode: None,
+            format: None,
+            converter: None,
+            backend: Some(ScanBackend::Wsd),
+        });
+
+        let repo = Arc::new(DeviceRepository::new());
+        let wsd_fake = Arc::new(FakeScanner::new());
+        let sane_fake = Arc::new(FakeScanner::new());
+
+        let mut dev = sample_device("dev-1", "http://192.168.1.50:80/mex");
+        let mut tokens = HashMap::new();
+        tokens.insert("profile-1".to_string(), "tok-1".to_string());
+        tokens.insert("profile-adf-wsd".to_string(), "tok-2".to_string());
+        dev.subscriptions.insert(
+            SubscriptionEventType::ScanAvailableEvent,
+            Subscription {
+                identifier: "sub-1".to_string(),
+                client_identifier: "client-sub-1".to_string(),
+                manager_address: "http://192.168.1.50:80/wsd/scan".to_string(),
+                reference_headers_xml: String::new(),
+                expires: Utc::now() + ChronoDuration::minutes(5),
+                destination_tokens: tokens,
+            },
+        );
+        dev.scan_tickets
+            .insert("profile-1".to_string(), ScanTicket::default());
+        dev.scan_tickets.insert(
+            "profile-adf-wsd".to_string(),
+            ScanTicket {
+                input_source: Some(InputSource::Adf),
+                ..ScanTicket::default()
+            },
+        );
+        repo.add(dev);
+
+        let cancel = CancellationToken::new();
+        let (manager, rx) = ScanJobManager::new_with_backends(
+            Arc::new(cfg),
+            Arc::clone(&repo),
+            wsd_fake.clone(),
+            Some(sane_fake.clone()),
+            cancel.clone(),
+        );
+        let proc_task = tokio::spawn(Arc::clone(&manager).run_processor(rx));
+
+        // profile-1 inherits global backend = Sane
+        manager.start_new_job(
+            Some("192.168.1.50".to_string()),
+            Some("client-sub-1".to_string()),
+            "profile-1".to_string(),
+            "scan-sane".to_string(),
+            None,
+        );
+        // profile-adf-wsd overrides backend = Wsd
+        manager.start_new_job(
+            Some("192.168.1.50".to_string()),
+            Some("client-sub-1".to_string()),
+            "profile-adf-wsd".to_string(),
+            "scan-wsd".to_string(),
+            Some("ADF".to_string()),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while (sane_fake.retrieve_counter.load(Ordering::Relaxed) < 1
+            || wsd_fake.retrieve_counter.load(Ordering::Relaxed) < 1)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(sane_fake.created_tickets.lock().unwrap().len(), 1);
+        assert_eq!(wsd_fake.created_tickets.lock().unwrap().len(), 1);
+        assert_eq!(wsd_fake.created_tickets.lock().unwrap()[0].images_to_transfer, 0);
+
+        cancel.cancel();
+        let _ = proc_task.await;
     }
 }

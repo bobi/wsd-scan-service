@@ -62,6 +62,8 @@ async fn main() -> Result<()> {
     info!(
         ip = %config.ip,
         port = config.port,
+        menu = ?config.menu,
+        backend = ?config.backend,
         wsd = wsd_enabled,
         mfnp = mfnp_enabled,
         "Starting WsdScanService"
@@ -69,26 +71,31 @@ async fn main() -> Result<()> {
 
     let cancel = CancellationToken::new();
 
-    // Scanner & WSD client
+    // Scanner backends & WSD client
     let wsd_client_impl = WsdClient::new(config.eventing_config(), config.wsd_timeout())?;
     let sane_options = config.sane.as_ref().map(|s| s.to_sane_options());
     let sane_scanner = Arc::new(SaneScanner::new(sane_options));
     let converter = ImageConverterService::from_current_dir();
     let ws_scanner = Arc::new(WsScanner::new(
         wsd_client_impl,
-        Arc::clone(&sane_scanner),
         converter.clone(),
         Arc::clone(&config),
     ));
     let wsd_client: Arc<dyn WsdDeviceClient> = ws_scanner.clone();
-    let scan_executor: Arc<dyn ScanExecutor> = ws_scanner;
+    let wsd_executor: Arc<dyn ScanExecutor> = ws_scanner;
+    let sane_executor: Arc<dyn ScanExecutor> = Arc::new(SaneScannerBackend::new(
+        Arc::clone(&sane_scanner),
+        converter,
+        config.sane.clone(),
+    ));
 
     // Shared job queue & SANE expiration loop
     let repository = Arc::new(DeviceRepository::new());
-    let (scan_job_manager, scan_job_rx) = ScanJobManager::new(
+    let (scan_job_manager, scan_job_rx) = ScanJobManager::new_with_backends(
         Arc::clone(&config),
         Arc::clone(&repository),
-        Arc::clone(&scan_executor),
+        wsd_executor,
+        Some(Arc::clone(&sane_executor)),
         cancel.clone(),
     );
 
@@ -160,18 +167,14 @@ async fn main() -> Result<()> {
     }
 
     // Optional Canon MFNP UDP push-scan stack
-    let mfnp_task = if let Some(mfnp_cfg) = config.mfnp.clone().filter(|m| m.enabled) {
-        let sane_backend: Arc<dyn ScanExecutor> = Arc::new(SaneScannerBackend::new(
-            Arc::clone(&sane_scanner),
-            converter,
-            config.sane.clone(),
-        ));
+    let mfnp_task = if mfnp_enabled {
+        let mfnp_cfg = config.mfnp.clone().unwrap_or_default();
         let direct_starter: Arc<dyn DirectScanJobStarter> = scan_job_manager.clone();
         let profiles = config.profiles.clone();
         let mfnp_cancel = cancel.clone();
         Some(tokio::spawn(async move {
             if let Err(err) =
-                run_mfnp_service(mfnp_cfg, profiles, direct_starter, sane_backend, mfnp_cancel)
+                run_mfnp_service(mfnp_cfg, profiles, direct_starter, sane_executor, mfnp_cancel)
                     .await
             {
                 error!(error = %err, "Canon MFNP service exited with error");

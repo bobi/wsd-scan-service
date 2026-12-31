@@ -3,7 +3,7 @@ use std::path::Path;
 use figment::Figment;
 use figment::providers::{Format, Toml};
 use tempfile::tempdir;
-use wsd_scan_service::config::{AppConfig, CliArgs};
+use wsd_scan_service::config::{AppConfig, CliArgs, MenuMode, ScanBackend};
 
 #[test]
 fn loads_real_docker_config_toml_with_cli_and_nested_overrides() {
@@ -15,60 +15,123 @@ fn loads_real_docker_config_toml_with_cli_and_nested_overrides() {
         ..Default::default()
     };
 
-    // Simulate nested WSD_SANE__ENABLED=false override via figment layer
-    let env_layer = Toml::string("[sane]\nenabled = false\n");
+    // Simulate WSD_BACKEND=wsd env override while keeping rest of config.toml intact
+    let env_layer = Toml::string("backend = \"wsd\"\n");
     let cfg = AppConfig::load_with_provider(&cli, env_layer).unwrap();
 
     assert_eq!(cfg.ip, "127.0.0.1");
     assert_eq!(cfg.port, 5000);
     assert_eq!(cfg.endpoint, "/wsd/scan");
+    assert_eq!(cfg.menu, MenuMode::Wsd);
+    assert_eq!(cfg.backend, ScanBackend::Wsd);
+    assert!(cfg.wsd_enabled());
+    assert!(!cfg.mfnp_enabled());
+    assert!(cfg.uses_wsd_backend());
+    assert!(!cfg.uses_sane_backend());
     assert_eq!(cfg.profiles.len(), 4);
     assert!(cfg.profiles.iter().all(|p| !p.id.is_empty()));
 
     let sane = cfg.sane.as_ref().unwrap();
-    assert!(!sane.enabled); // overridden by env layer while keeping rest of [sane]
     assert_eq!(sane.device, "pixma:MF220_{Ip}");
     assert_eq!(sane.format.as_deref(), Some("pnm"));
     assert!(sane.converters.contains_key("default"));
     assert!(sane.converters.contains_key("autocrop"));
 
     let wsd = cfg.wsd.as_ref().unwrap();
-    assert!(wsd.enabled);
     assert!(wsd.converters.contains_key("autocrop"));
-    assert!(cfg.wsd_enabled());
-    assert!(!cfg.mfnp_enabled());
 }
 
 #[test]
-fn protocol_toggles_and_mfnp_validation() {
+fn menu_modes_per_profile_backend_and_mfnp_validation() {
     let dir = tempdir().unwrap();
 
-    // Both WSD and MFNP disabled -> rejected
-    let both_off = dir.path().join("both-off.toml");
+    // Global backend = "sane" without [sane].device -> rejected
+    let sane_no_device = dir.path().join("sane-no-device.toml");
     std::fs::write(
-        &both_off,
+        &sane_no_device,
         format!(
-            "ip = \"127.0.0.1\"\noutput_dir = {:?}\n\n[wsd]\nenabled = false\n\n[mfnp]\nenabled = false\n",
+            "ip = \"127.0.0.1\"\noutput_dir = {:?}\nbackend = \"sane\"\n\n[[profiles]]\nname = \"Scan 300\"\nresolution = 300\n",
             dir.path()
         ),
     )
     .unwrap();
     let err = AppConfig::load_with_provider(
         &CliArgs {
-            config: both_off,
+            config: sane_no_device,
             ..Default::default()
         },
         Figment::new(),
     )
     .unwrap_err();
-    assert!(err.to_string().contains("At least one scan protocol"));
+    assert!(err.to_string().contains("sane.device"));
 
-    // MFNP enabled without [sane].device -> rejected
+    // Per-profile backend = "sane" (with global backend = "wsd") without [sane].device -> rejected
+    let profile_sane_no_device = dir.path().join("profile-sane-no-device.toml");
+    std::fs::write(
+        &profile_sane_no_device,
+        format!(
+            "ip = \"127.0.0.1\"\noutput_dir = {:?}\nbackend = \"wsd\"\n\n[[profiles]]\nname = \"Scan 300\"\nresolution = 300\nbackend = \"sane\"\n",
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let err = AppConfig::load_with_provider(
+        &CliArgs {
+            config: profile_sane_no_device,
+            ..Default::default()
+        },
+        Figment::new(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("sane.device"));
+
+    // Mixed per-profile backends: global backend = "sane", ADF profile overrides backend = "wsd"
+    let mixed_path = dir.path().join("mixed.toml");
+    std::fs::write(
+        &mixed_path,
+        format!(
+            r#"
+ip = "127.0.0.1"
+output_dir = {:?}
+menu = "wsd"
+backend = "sane"
+
+[sane]
+device = "pixma:MF220_{{Ip}}"
+
+[[profiles]]
+name = "Flatbed 600"
+resolution = 600
+
+[[profiles]]
+name = "ADF 300"
+resolution = 300
+source = "ADF"
+backend = "wsd"
+"#,
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let mixed = AppConfig::load_with_provider(
+        &CliArgs {
+            config: mixed_path,
+            ..Default::default()
+        },
+        Figment::new(),
+    )
+    .unwrap();
+    assert!(mixed.uses_sane_backend());
+    assert!(mixed.uses_wsd_backend());
+    assert_eq!(mixed.profile_backend_by_id("p1"), ScanBackend::Sane);
+    assert_eq!(mixed.profile_backend_by_id("p2"), ScanBackend::Wsd);
+
+    // MFNP menu without [sane].device -> rejected
     let no_sane = dir.path().join("mfnp-no-sane.toml");
     std::fs::write(
         &no_sane,
         format!(
-            "ip = \"127.0.0.1\"\noutput_dir = {:?}\n\n[wsd]\nenabled = false\n\n[mfnp]\nenabled = true\n\n[[profiles]]\nname = \"Scan 300\"\nresolution = 300\n",
+            "ip = \"127.0.0.1\"\noutput_dir = {:?}\nmenu = \"mfnp\"\n\n[[profiles]]\nname = \"Scan 300\"\nresolution = 300\n",
             dir.path()
         ),
     )
@@ -83,7 +146,46 @@ fn protocol_toggles_and_mfnp_validation() {
     .unwrap_err();
     assert!(err.to_string().contains("sane.device"));
 
-    // MFNP-only with WSD disabled + custom client button mapping -> succeeds
+    // MFNP button mapped to profile with explicit backend = "wsd" -> rejected
+    let mfnp_wsd_btn = dir.path().join("mfnp-wsd-btn.toml");
+    std::fs::write(
+        &mfnp_wsd_btn,
+        format!(
+            r#"
+ip = "127.0.0.1"
+output_dir = {:?}
+menu = "both"
+backend = "sane"
+
+[sane]
+device = "pixma:MF220_{{Ip}}"
+
+[[mfnp.clients]]
+name = "Scan Local"
+[mfnp.clients.buttons]
+color = "ADF WSD"
+
+[[profiles]]
+name = "ADF WSD"
+resolution = 300
+source = "ADF"
+backend = "wsd"
+"#,
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let err = AppConfig::load_with_provider(
+        &CliArgs {
+            config: mfnp_wsd_btn,
+            ..Default::default()
+        },
+        Figment::new(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("backend = 'wsd'"));
+
+    // MFNP-only menu with custom client button mapping -> succeeds
     let mfnp_only = dir.path().join("mfnp-only.toml");
     std::fs::write(
         &mfnp_only,
@@ -91,16 +193,12 @@ fn protocol_toggles_and_mfnp_validation() {
             r#"
 ip = "127.0.0.1"
 output_dir = {:?}
-
-[wsd]
-enabled = false
+menu = "mfnp"
 
 [sane]
-enabled = false
 device = "pixma:MF220_{{Ip}}"
 
 [mfnp]
-enabled = true
 host = "192.168.8.20"
 
 [[mfnp.clients]]
@@ -160,7 +258,7 @@ fn forced_sane_format_without_default_converter_fails_validation() {
     std::fs::write(
         &cfg_path,
         format!(
-            "ip = \"127.0.0.1\"\noutput_dir = {:?}\n\n[sane]\nenabled = true\ndevice = \"pixma:test\"\nformat = \"pnm\"\n",
+            "ip = \"127.0.0.1\"\noutput_dir = {:?}\nbackend = \"sane\"\n\n[sane]\ndevice = \"pixma:test\"\nformat = \"pnm\"\n",
             dir.path()
         ),
     )

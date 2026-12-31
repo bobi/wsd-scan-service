@@ -50,7 +50,7 @@ This is a 4-crate Rust Cargo workspace (`tokio` + `axum` + `reqwest` + `roxmltre
 
 ### Key Design Patterns
 
-**Configuration** — layered via `figment` + `clap`: `config.toml` (path via `-c`/`--config` or `WSD_CONFIG`) → `WSD_*` environment variables (`__` splits nested tables, e.g. `WSD_SANE__ENABLED=false`) → CLI flags (`--ip`, `--port`, `--output-dir`, `--endpoint`), with strict unknown-field checking. A volume-mounted `/app/config.toml` is the production configuration mechanism.
+**Configuration** — layered via `figment` + `clap`: `config.toml` (path via `-c`/`--config` or `WSD_CONFIG`) → `WSD_*` environment variables (`__` splits nested tables, e.g. `WSD_MENU=mfnp`, `WSD_BACKEND=wsd`, `WSD_DISCOVERY__IPV6=true`) → CLI flags (`--ip`, `--port`, `--output-dir`, `--endpoint`), with strict unknown-field checking. A volume-mounted `/app/config.toml` is the production configuration mechanism.
 
 **Protocol Stack** — WS-Discovery runs over raw UDP multicast (port 3702, RAII multicast leave + close on drop); the scan service uses SOAP 1.2 + WS-Addressing (August 2004) + MTOM/XOP over `reqwest` and an `axum` callback endpoint.
 

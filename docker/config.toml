@@ -4,6 +4,12 @@ port = 5000
 output_dir = "/app/scans"
 endpoint = "/wsd/scan"
 
+# Scanner panel menu / push-scan trigger protocol: "wsd", "mfnp", or "both" (default: "wsd")
+menu = "wsd"
+
+# Default scan backend for profiles without an explicit `backend`: "wsd" or "sane" (default: "wsd")
+backend = "sane"
+
 # Subscription & device lifecycle timings (optional)
 # subscription_ttl = 300
 # renew_check_interval = 10
@@ -11,7 +17,6 @@ endpoint = "/wsd/scan"
 # removal_grace_ms = 10000
 
 [sane]
-enabled = true
 device = "pixma:MF220_{Ip}"
 format = "pnm"
 args = ["--calibrate", "Never", "--buffer-size=1024"]
@@ -42,7 +47,7 @@ args = [
 ]
 
 [wsd]
-enabled = true
+# timeout = 180
 
 [wsd.converters.autocrop]
 command = "sh"
@@ -56,10 +61,9 @@ args = [
   "-strip",
 ]
 
-# Optional: Canon MFNP push-scan over UDP 8610 (disabled by default; can run with or instead of [wsd]).
-# Requires [sane].device to be configured (scans are pulled via SANE scanimage).
-[mfnp]
-enabled = false
+# Optional: Canon MFNP push-scan over UDP 8610 (enable by setting `menu = "mfnp"` or `menu = "both"`).
+# Requires [sane].device to be configured (MFNP buttons always scan via SANE).
+# [mfnp]
 # host = "192.168.8.20"   # optional; auto-discovers via UDP broadcast when omitted
 # port = 8610
 # poll_interval_ms = 4000
@@ -77,6 +81,7 @@ enabled = false
 [[profiles]]
 name = "Scan to ... (300dpi)"
 resolution = 300
+# backend = "wsd"         # optional per-profile override ("wsd" or "sane")
 
 [[profiles]]
 name = "Scan to ... (600dpi)"
